@@ -17,7 +17,8 @@ brings the hromada transport). Not on npm.
     pause on a mass delete or a mass modification, links never followed, names this platform cannot hold and case
     collisions skipped with a reason, a torn record log cut back.
 - **Engine fixes the disk fuzz found**: a resolve is superseded by a version that knew all its parents; a resolve that
-  only re-asserts a replaced winner takes no part (SPEC 5.3). `write`/`remove` take a `basis`.
+  only re-asserts a replaced winner takes no part (SPEC 5.3); neither rule reads a forked actor's vectors (the engine
+  fuzz found a loss when one did). `write`/`remove` take a `basis`.
 - Tests: 68, among them crashes injected between replace steps, a full disk, files changing while read; a disk fuzz on
   three real folders (200 worlds clean) and the engine fuzz (3 000 more worlds clean).
 
