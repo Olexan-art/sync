@@ -9,6 +9,7 @@ export const TRASH_DIR = ".hromada-trash";
 export const PART_SUFFIX = ".hromada.part";
 
 const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: Windows forbids control characters in file names
 const WIN_BAD_CHARS = /[<>:"\\|?*\x00-\x1f]/;
 
 /** Why `path` (format-valid) cannot be created on this platform, or undefined when it can. */

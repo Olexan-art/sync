@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 - 2026-11-29
+
+Real folders on disk. Still no network: replicas exchange records and chunks through the caller's code (stage 0.4
+brings the hromada transport). Not on npm.
+
+- **`SyncFolder`**: `create`, `join`, `open`, `sync({ full })`, `receive`, `localChunk`, `compact`, `pruneTrash`, `close`.
+  - Scan: content-defined chunks with FastCDC from `@hromada/recpack` (16/64/256 KiB), unchanged files skipped by size,
+    mtime, ctime and inode, stat checked before and after hashing (a file being written waits), a full integrity pass on
+    demand.
+  - Local changes are recorded on the version the disk held - every version of that content - so an incoming version
+    is never silently superseded by an edit made before it arrived.
+  - Apply: files built from chunks next to the target, checked by SHA-256, the old file moved to `.hromada-trash`
+    first, then renamed in place; a journal with fsync finishes or rolls back after a crash at any step.
+  - Safety: the folder's marker (no marker, no run), a copied folder becomes a new replica, one process per folder, a
+    pause on a mass delete or a mass modification, links never followed, names this platform cannot hold and case
+    collisions skipped with a reason, a torn record log cut back.
+- **Engine fixes the disk fuzz found**: a resolve is superseded by a version that knew all its parents; a resolve that
+  only re-asserts a replaced winner takes no part (SPEC 5.3). `write`/`remove` take a `basis`.
+- Tests: 68, among them crashes injected between replace steps, a full disk, files changing while read; a disk fuzz on
+  three real folders (200 worlds clean) and the engine fuzz (3 000 more worlds clean).
+
 ## 0.2.1 - 2026-11-29
 
 Hardening of the engine before the disk layer. Format 1 is still a draft; this changes it where noted.

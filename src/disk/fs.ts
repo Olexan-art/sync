@@ -23,6 +23,8 @@ export interface DiskFs {
   writeNew(p: string, pieces: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<void>;
   /** Makes a folder's entries durable (a no-op where the platform cannot). */
   syncDir(p: string): Promise<void>;
+  /** Sets a file's permission bits (the executable bit; a no-op on Windows). */
+  chmod(p: string, mode: number): Promise<void>;
   /** Creates a file only if it does not exist yet (a lock); false when it does. */
   createExclusive(p: string, data: Uint8Array): Promise<boolean>;
 }
@@ -95,6 +97,9 @@ export const nodeFs: DiskFs = {
     } catch {
       // Windows cannot open or fsync a folder: NTFS makes the rename durable with the file's own flush
     }
+  },
+  async chmod(p, mode) {
+    if (process.platform !== "win32") await fsp.chmod(p, mode);
   },
   async createExclusive(p, data) {
     try {

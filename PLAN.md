@@ -308,12 +308,26 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 | **0.1** | **Engine core and format**: canonical encoding, RFC 9162 Merkle, signed batches, actors and epochs, vectors, a new epoch per start, records (`put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`, `close`), conflict rules, clone and rollback detection, in-memory log and snapshot with proofs, an invariant checker. **The format freezes.** | invariants green in unit tests |
 | **0.2** | **Simulation**: 3-5 replicas, simulated network, offline/online, forwarding, every scenario of section 17, fuzz | fuzz green and stable |
 | **0.2.1** | **Hardening** (done): a copy never replaces what stands at its name, 16-hex copy ids, batch and pending limits, adversarial revocation tests, the revocation guarantee's edge written down | tests and fuzz green |
-| **0.3** | **Real disk**: scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
+| **0.3** | **Real disk** (done): scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
 | **0.4** | **hromada**: hello, index, blocks; two real machines; hromada 5.6 (member event, slot attestation, revoke); slot reachability | examples 01 and 05 |
 | **0.5** | modes and rights, ACL, `until` and cutoffs, invitations, forwarding through a third machine, many sources | examples 02, 03, 06 |
 | **0.6** | adaptive watcher, hashing worker, small-file batches, benchmark and memory budget | the 100 000-file goals |
 | **0.7** | CLI, `explain`/`preview`, MCP with confirmations, disk limits, metrics, CI on 6 machines | all green, example 04 |
 | **1.0** | docs, the `/sync/` page, GIFs; publishing **only on the owner's instruction** | - |
+
+## 18a. What 0.3 delivered, and what it left
+
+Delivered: `SyncFolder` - a scan with content-defined chunks (recpack's FastCDC), size+mtime+ctime+inode to skip
+unchanged files and a full integrity pass on demand, stat before and after hashing; local changes recorded on the
+version the disk held (every version of that content); atomic replace with a journal, fsync and recovery after a crash
+at any step; `.hromada-trash` with retention; `.hromada-ignore` and `ignore.local`; the folder marker and a copy
+detected by the root's inode; one process per folder; a pause on a mass delete or a mass modification; names this
+platform cannot hold, case collisions and links skipped with a reason; the record log with torn-tail recovery and
+compaction; tests with injected crashes, a full disk and files changing while read; a disk fuzz on three real folders.
+
+Left for 0.3.x: the GC floor that folds old vector entries (vectors still grow by one entry per replica start that wrote
+a path); `prune` records for trash retention (retention is local and silent today); names stored in NFD on a Linux
+disk (the scan reads them as NFC and cannot reopen them); setting the recorded mtime on written files.
 
 ## 19. Not in v1
 

@@ -4,6 +4,7 @@ import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hex } from "../src/enc.js";
@@ -329,5 +330,43 @@ test("disk: links and junctions are not followed", async () => {
   await cycle(a, b);
   assert.ok(!existsSync(join(db, "link")));
   await a.close();
+  await b.close();
+});
+
+test("disk: on a case-insensitive disk two names that differ only in case are not both written", async () => {
+  const { a, b, db } = await pair();
+  const probe = join(db, ".hromada", "ProbeCase");
+  await fsp.writeFile(probe, "");
+  const insensitive = existsSync(join(db, ".hromada", "probecase"));
+  await fsp.rm(probe);
+  if (!insensitive) return; // Linux: both names are fine
+  await put(db, "Readme.md", "one, already on this disk");
+  await b.sync();
+  // a Linux machine holds README.md beside it: recorded as a version of another path
+  const two = Buffer.from("two");
+  const h = createHash("sha256").update(two).digest();
+  a.replica.write("README.md", { type: "file", size: 3, mtime: 1, sha256: h, chunks: [{ len: 3, sha: h }] });
+  await a.sync();
+  await exchange(a, b);
+  const r = await b.sync();
+  assert.ok(r.skipped.some((s) => s.path === "README.md" && s.reason.includes("only in case")), JSON.stringify(r.skipped));
+  assert.equal(await read(db, "Readme.md"), "one, already on this disk", "the name already on the disk keeps its file");
+  await a.close();
+  await b.close();
+});
+
+test("disk: the record log compacts to a snapshot, and the folder opens the same afterwards", async () => {
+  const { a, b, da } = await pair();
+  for (let i = 0; i < 20; i++) {
+    await put(da, "often.txt", `version ${i}`);
+    await a.sync();
+  }
+  const before = hex(a.replica.view().get("often.txt")!.sha256!);
+  const r = await a.compact();
+  assert.ok(r.after < r.before, `${r.after} < ${r.before}`);
+  await a.close();
+  const again = await SyncFolder.open(da, { meshId });
+  assert.equal(hex(again.replica.view().get("often.txt")!.sha256!), before);
+  await again.close();
   await b.close();
 });

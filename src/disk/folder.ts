@@ -14,7 +14,7 @@ import type { Entry } from "../state.js";
 import { merge } from "../vector.js";
 import { nodeFs, type DiskFs } from "./fs.js";
 import { Ignore } from "./ignore.js";
-import { appendLog, readLog, type LogItem } from "./log.js";
+import { appendLog, encodeItem, readLog, type LogItem } from "./log.js";
 import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents } from "./paths.js";
 
 /** Chunk sizes: 16 / 64 / 256 KiB around content-defined cuts (recpack's FastCDC), as hromada's drop. */
@@ -57,7 +57,7 @@ export interface SyncReport {
   skipped: { path: string; reason: string }[];
 }
 
-interface Marker {
+export interface Marker {
   v: 1;
   folderId: string;
   meshId: string;
@@ -105,7 +105,7 @@ export class SyncFolder {
     readonly root: string,
     private readonly o: FolderOptions,
     private readonly fs: DiskFs,
-    private readonly marker: Marker,
+    readonly marker: Marker,
     replica: Replica,
     readonly copied: boolean,
   ) {
@@ -237,6 +237,20 @@ export class SyncFolder {
       }
     }
     await appendLog(this.fs, STATE(this.root, "records.log"), items);
+  }
+
+  /** Rewrites the record log as a snapshot: the records that still count and stubs for the rest (PLAN.md 6). The new
+   * log is written next to the old one and renamed over it, so a crash leaves one or the other. */
+  async compact(): Promise<{ before: number; after: number }> {
+    await this.persist();
+    const file = STATE(this.root, "records.log");
+    const before = (await this.fs.readFile(file).catch(() => new Uint8Array())).length;
+    const snap = this.replica.snapshot();
+    const items: LogItem[] = [...snap.records.map((r) => ({ kind: "record" as const, ...r })), ...snap.stubs.map((stub) => ({ kind: "stub" as const, stub }))];
+    const bytes = Buffer.concat(items.map(encodeItem));
+    await this.fs.writeDurable(file, bytes);
+    this.written = new Set([...snap.records.map((r) => hex(sha(r.bytes))), ...snap.stubs.map((s) => "stub:" + hex(s.leaf))]);
+    return { before, after: bytes.length };
   }
 
   /** Takes records and stubs from a peer and keeps them. */
@@ -433,7 +447,8 @@ export class SyncFolder {
     const view = this.replica.view();
     const platform = this.o.platform ?? process.platform;
     const taken = new Map<string, string>();
-    for (const p of [...view.keys()].sort()) {
+    // on a case-insensitive disk, the name already on the disk keeps it; among new ones, the first in sorted order
+    for (const p of [...view.keys()].sort((x, y) => Number(disk.has(y)) - Number(disk.has(x)) || (x < y ? -1 : x > y ? 1 : 0))) {
       const k = caseKey(p);
       if (this.caseInsensitive && taken.has(k) && taken.get(k) !== p) continue;
       taken.set(k, p);
@@ -596,6 +611,7 @@ export class SyncFolder {
     }
     await this.fs.syncDir(dir);
     await this.journalDone(id);
+    if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
     this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: v.chunks.map((c) => [c.len, hex(c.sha)]), vector: toHexRefs(v.vector) });
     report.applied.push(p);

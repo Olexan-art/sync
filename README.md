@@ -5,14 +5,15 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/sync/blob/main/LICENSE)
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
-[![status](https://img.shields.io/badge/status-0.2%20engine%20preview-orange)](PLAN.md)
+[![status](https://img.shields.io/badge/status-0.3%20disk%2C%20no%20network%20yet-orange)](PLAN.md)
 
 English · [Українська](README.uk.md) · [Docs and examples](https://hromada.pages.dev/sync/)
 
-> **Status: 0.2, an engine preview - not a folder sync you can run yet.** What is here is the core every later stage
-> stands on: the signed log format and the engine that decides, on every machine alike, what a folder contains, who
-> may change it and how conflicts end. It runs in memory. Real folders on disk (0.3) and transport over the
-> [hromada](https://github.com/Olexan-art/hromada) mesh (0.4) come next; see [PLAN.md](PLAN.md). Not on npm yet.
+> **Status: 0.3 - real folders on disk, no network yet.** The engine decides, on every machine alike, what a folder
+> contains, who may change it and how conflicts end; `SyncFolder` keeps a real folder in step with it - scan, atomic
+> replace with a journal, trash, ignore rules, safety stops. Replicas exchange records and chunks through your code
+> today; the transport over the [hromada](https://github.com/Olexan-art/hromada) mesh is stage 0.4 ([PLAN.md](PLAN.md)).
+> Not on npm yet.
 
 <img alt="Two laptops edit the same file offline; when they meet both keep the same winner and the other version as a copy" src="https://raw.githubusercontent.com/Olexan-art/sync/main/docs/demo.gif">
 
@@ -36,21 +37,24 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## How it was tested
 
-- 50 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 68 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
   converge with no accepted version lost. **5 000 worlds of 120-200 steps run clean**; on the way there the fuzz found
   15 real ways to lose data, each fixed and written into [SPEC.md](SPEC.md).
+- **Real folders** (0.3): a crash injected at every step of a file replace, a full disk, files changing while read,
+  links, reserved names, case collisions, a torn log, a copied folder; and **a disk fuzz** - three real folders taking
+  random edits, deletes, syncs, exchanges and restarts converge with every written content kept (200 worlds clean).
 
 ```sh
-npm ci && npm run build && npm test             # 50 tests, including 120 fuzz worlds
+npm ci && npm run build && npm test             # 68 tests: unit, disk with injected faults, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
 ## Examples you can run
 
-[examples/](examples/): four whole programs of about 30 lines, run by the tests on every change.
+[examples/](examples/): five whole programs of about 30 lines, run by the tests on every change.
 
 | File | What it shows |
 |---|---|
@@ -58,6 +62,7 @@ FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 | [02-order-does-not-matter.mjs](examples/02-order-does-not-matter.mjs) | Three machines' changes in all 6 arrival orders: one resulting state |
 | [03-revoke-a-laptop.mjs](examples/03-revoke-a-laptop.mjs) | A lost laptop revoked: what it wrote before stays, its stolen key cannot write |
 | [04-restore-from-backup.mjs](examples/04-restore-from-backup.mjs) | A machine restored from an old backup edits offline: no version is overwritten |
+| [05-two-real-folders.mjs](examples/05-two-real-folders.mjs) | Two real folders: files and folders arrive, an edit on both keeps both, a delete goes to the trash |
 
 ```js
 import { Replica, replicaKey, RIGHTS } from "@hromada/sync";

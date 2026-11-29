@@ -198,6 +198,18 @@ record of a branch may never have reached anyone, so the real split cannot be to
 tell the branches apart, so no vector dominates them; a fork version stops being a head only when it is settled. One head, or several with the same content (type, size, flags,
 sha256), is a settled path. Otherwise the path is **in conflict**.
 
+Two more rules decide the heads, both found by the fuzz on real folders:
+
+- **A resolve is superseded by a version that knew all its parents.** What a resolve knew is the merge of its parents'
+  vectors (its author's own entry only makes building on it visible). A version whose knowledge (its vector; for a
+  resolve, its parents' merge) strictly passes that, and which is not itself behind the resolve, supersedes it:
+  resolving those parents is deterministic, so whoever saw them saw this outcome, whichever replica recorded it.
+  Resolutions of the same parents (one `resolutionId`) never supersede each other.
+- **A resolve that only re-asserts a replaced winner takes no part.** When another head, with other content, saw the
+  resolve's winner origin, the resolve is dropped from the heads: its losers already have their copies, and its
+  content was replaced knowingly.
+- If these rules would leave a path with no head, the heads by vectors alone are used.
+
 ### 5.4 Conflicts
 
 Every head has an **origin**: itself for a `put` or `delete`, its `winner` for a `resolve`. Heads are ordered by:

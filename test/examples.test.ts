@@ -13,6 +13,7 @@ const expect: Record<string, RegExp[]> = {
   "02-order-does-not-matter.mjs": [/6 arrival orders, 1 resulting folder state/, /copies: 2/],
   "03-revoke-a-laptop.mjs": [/laptop may write now: false/, /write refused: not_allowed/, /nas: report\.txt\n/],
   "04-restore-from-backup.mjs": [/versions kept: 2/, /pc and laptop agree: true/],
+  "05-two-real-folders.mjs": [/pc has: notes\.md, photos, photos\/cat\.jpg/, /2 versions of notes\.md on each side/, /moved to its trash/, /same files on both: true/],
 };
 
 for (const [file, res] of Object.entries(expect)) {
