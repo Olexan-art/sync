@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.3 - unreleased
+
+- **0.4.2 on npm has no `dist/`**, so `import "@hromada/sync"` fails with ERR_MODULE_NOT_FOUND. The publish workflow ran
+  `npm ci` and `npm publish` with no build in between. `prepack` now builds (as in hromada), and CI and publish fail
+  when the packed file list lacks `dist/index.js` or `dist/index.d.ts`.
+
 ## 0.4.2 - 2026-11-30
 
 Fixes from a review of the transport, each with a test that fails without it, and an example of all three libraries.

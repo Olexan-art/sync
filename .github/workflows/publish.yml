@@ -59,5 +59,13 @@ jobs:
         run: npm install -g npm@11
       - run: npm ci
       - run: npm pack --dry-run
+      - name: The package carries dist/index.js and its types
+        run: |
+          npm pack --dry-run --json | node -e '
+            let s = ""; process.stdin.on("data", (d) => (s += d)).on("end", () => {
+              const files = JSON.parse(s)[0].files.map((f) => f.path);
+              const missing = ["dist/index.js", "dist/index.d.ts"].filter((f) => !files.includes(f));
+              if (missing.length) { console.error("the package would ship without " + missing.join(", ")); process.exit(1); }
+            });'
       - if: ${{ !inputs.dry_run }}
         run: npm publish --provenance --access public
