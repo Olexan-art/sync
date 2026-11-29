@@ -75,14 +75,14 @@ test("records: every kind round-trips byte for byte", () => {
     { kind: "put", ...A, counter: 2, path: "photos", type: "dir", mtime: 5, vector: [ref(A, 2)] },
     { kind: "delete", ...A, counter: 3, path: "old.txt", type: "file", vector: sortVector([ref(A, 3), ref(B, 9)]) },
     {
-      kind: "resolve", ...A, counter: 4, path: "doc.txt",
+      kind: "resolve", ...A, counter: 4, path: "doc.txt", type: "file", mtime: 9, sha256: bytes(32, 0x55), size: 3, chunks: [{ len: 3, sha: bytes(32, 0x56) }],
       vector: sortVector([ref(A, 2), ref(B, 2)]),
       parents: sortRefs([ref(A, 2), ref(B, 2)]),
       winner: ref(A, 2),
       copies: [{ path: "doc.sync-conflict-20261129-120000-abcdef.txt", of: ref(B, 2) }],
     },
     { kind: "prune", ...A, counter: 5, path: "x", vector: [ref(B, 1)] },
-    { kind: "acl", ...A, counter: 6, subject: bytes(32, 0x44), rights: 3, until: 1_800_000_000_000 },
+    { kind: "acl", ...A, counter: 6, subject: bytes(32, 0x44), rights: 3, until: 1_800_000_000_000, vector: [ref(A, 6)] },
     { kind: "cutoff", ...A, counter: 7, subject: B.replicaId, subjectEpoch: B.epoch, limit: 41 },
     { kind: "close", ...A, counter: 8, limit: 8 },
   ];
@@ -127,10 +127,12 @@ test("records: rules of SPEC section 2 are enforced", () => {
   assert.throws(() => encodeRecord({ ...f, type: "dir" }), code("bad_record"));
   assert.throws(() => encodeRecord({ ...f, subject: bytes(32, 1) }), code("bad_field"));
   assert.throws(() => encodeRecord({ kind: "acl", ...A, counter: 1 }), code("missing_field"));
-  const res: SyncRecord = { kind: "resolve", ...A, counter: 4, path: "d", vector: [ref(A, 2)], parents: sortRefs([ref(A, 2), ref(B, 2)]), winner: ref(A, 2) };
+  const res: SyncRecord = { kind: "resolve", ...A, counter: 4, path: "d", type: "dir", mtime: 1, vector: [ref(A, 2)], parents: sortRefs([ref(A, 2), ref(B, 2)]), winner: ref(A, 2) };
   assert.doesNotThrow(() => encodeRecord(res));
   assert.throws(() => encodeRecord({ ...res, parents: [ref(A, 2)] }), code("bad_record"));
-  assert.throws(() => encodeRecord({ ...res, winner: ref(A, 3) }), code("bad_record"));
+  assert.doesNotThrow(() => encodeRecord({ ...res, winner: ref(A, 1) })); // an origin, not necessarily a parent
+  assert.throws(() => encodeRecord({ ...res, type: undefined }), code("bad_record"));
+  assert.throws(() => encodeRecord({ kind: "acl", ...A, counter: 6, subject: bytes(32, 1), vector: [ref(A, 5)] }), code("bad_record"));
   assert.throws(() => encodeRecord({ ...res, copies: [{ path: "c", of: ref(A, 2) }] }), code("bad_record")); // a copy of the winner
   const unsorted = sortRefs([ref(A, 2), ref(B, 2)]).reverse();
   assert.throws(() => encodeRecord({ ...res, parents: unsorted }), code("bad_order"));

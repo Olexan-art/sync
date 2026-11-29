@@ -55,9 +55,9 @@ const BASE: Field[] = ["kind", "replicaId", "epoch", "counter"];
 const ALLOWED: Record<Kind, Field[]> = {
   put: [...BASE, "path", "type", "size", "mtime", "flags", "sha256", "chunks", "vector"],
   delete: [...BASE, "path", "type", "vector"],
-  resolve: [...BASE, "path", "vector", "parents", "winner", "copies"],
+  resolve: [...BASE, "path", "type", "size", "mtime", "flags", "sha256", "chunks", "vector", "parents", "winner", "copies"],
   prune: [...BASE, "path", "vector"],
-  acl: [...BASE, "subject", "rights", "until"],
+  acl: [...BASE, "subject", "rights", "until", "vector"],
   cutoff: [...BASE, "subject", "limit", "subjectEpoch"],
   close: [...BASE, "limit"],
 };
@@ -66,7 +66,7 @@ const REQUIRED: Record<Kind, Field[]> = {
   delete: ["path", "vector"],
   resolve: ["path", "vector", "parents", "winner"],
   prune: ["path", "vector"],
-  acl: ["subject"],
+  acl: ["subject", "vector"],
   cutoff: ["subject", "subjectEpoch"],
   close: [],
 };
@@ -110,10 +110,10 @@ export function checkRecord(r: SyncRecord): void {
   if (r.subjectEpoch !== undefined && !isBytes(r.subjectEpoch, 16)) bad("bad_record", "subjectEpoch must be 16 bytes");
   if (r.sha256 !== undefined && !isBytes(r.sha256, 32)) bad("bad_record", "sha256 must be 32 bytes");
 
-  if (r.kind === "put" || r.kind === "delete") {
+  if (r.kind === "put" || r.kind === "delete" || r.kind === "resolve") {
     if (r.type !== "file" && r.type !== "dir") bad("bad_record", "type must be file or dir");
   }
-  if (r.kind === "put") {
+  if (r.kind === "put" || r.kind === "resolve") {
     const size = r.size ?? 0;
     if (r.type === "dir") {
       if (size || r.exec || r.sha256 || r.chunks?.length) bad("bad_record", "a dir has no size, flags, sha256 or chunks");
@@ -132,7 +132,7 @@ export function checkRecord(r: SyncRecord): void {
   if (r.vector) {
     for (const v of r.vector) checkRef(v, "vector entry");
     for (let i = 1; i < r.vector.length; i++) if (compareBytes(actorKey(r.vector[i - 1]!), actorKey(r.vector[i]!)) >= 0) bad("bad_order", "vector must be sorted by actor, one entry each");
-    if (r.kind === "put" || r.kind === "delete") {
+    if (r.kind === "put" || r.kind === "delete" || r.kind === "acl") {
       const self = r.vector.find((v) => equalBytes(v.replicaId, r.replicaId) && equalBytes(v.epoch, r.epoch));
       if (!self || self.counter !== r.counter) bad("bad_record", "a new version's vector holds its author at the record's counter");
     }
@@ -143,12 +143,11 @@ export function checkRecord(r: SyncRecord): void {
     for (const p of ps) checkRef(p, "parent");
     for (let i = 1; i < ps.length; i++) if (compareBytes(refKey(ps[i - 1]!), refKey(ps[i]!)) >= 0) bad("bad_order", "parents must be sorted and unique");
     checkRef(r.winner, "winner");
-    if (!ps.some((p) => sameRef(p, r.winner!))) bad("bad_record", "the winner must be a parent");
     const cs = r.copies ?? [];
     for (const c of cs) {
       checkPath(c.path);
       checkRef(c.of, "copy source");
-      if (sameRef(c.of, r.winner!) || !ps.some((p) => sameRef(p, c.of))) bad("bad_record", "a copy is of a losing parent");
+      if (sameRef(c.of, r.winner!)) bad("bad_record", "no copy is of the winner");
     }
     for (let i = 1; i < cs.length; i++) if (compareBytes(Buffer.from(cs[i - 1]!.path), Buffer.from(cs[i]!.path)) >= 0) bad("bad_order", "copies must be sorted by path, unique");
   }

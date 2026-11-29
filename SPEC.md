@@ -55,13 +55,13 @@ another type must be present and non-empty.
 | Field | put | delete | resolve | prune | acl | cutoff | close |
 |---|---|---|---|---|---|---|---|
 | path | R | R | R | R | - | - | - |
-| type | R | R | - | - | - | - | - |
-| size | O (file) | - | - | - | - | - | - |
-| mtime | R | - | - | - | - | - | - |
-| flags | O | - | - | - | - | - | - |
-| sha256 | R (file) | - | - | - | - | - | - |
-| chunks | O (file, size > 0) | - | - | - | - | - | - |
-| vector | R | R | R | R | - | - | - |
+| type | R | R | R | - | - | - | - |
+| size | O (file) | - | O (file) | - | - | - | - |
+| mtime | R | - | R | - | - | - | - |
+| flags | O | - | O | - | - | - | - |
+| sha256 | R (file) | - | R (file) | - | - | - | - |
+| chunks | O (file, size > 0) | - | O (file, size > 0) | - | - | - | - |
+| vector | R | R | R | R | R | - | - |
 | parents | - | - | R | - | - | - | - |
 | winner | - | - | R | - | - | - | - |
 | copies | - | - | O | - | - | - | - |
@@ -71,11 +71,12 @@ another type must be present and non-empty.
 | limit | - | - | - | - | - | R | R |
 | subjectEpoch | - | - | - | - | - | R | - |
 
-A `put` of a directory has no `size`, `flags`, `sha256` or `chunks`; a `put` of a file has `sha256`, and `chunks`
-exactly when `size > 0`. A `put` or `delete` is a new version by its author, so its `vector` holds the author's actor
-with the record's own `counter`. A `resolve` does not advance anything: its `vector` is the merge of the parents'
-vectors (checked by the engine, which knows them); `winner` is one of `parents`; every copy's `of` is a parent other
-than the winner, and copy paths are unique. `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<ref> parents)`.
+A `put` or `resolve` of a directory has no `size`, `flags`, `sha256` or `chunks`; of a file it has `sha256`, and
+`chunks` exactly when `size > 0`. A `put`, `delete` or `acl` is a new version by its author, so its `vector` holds the
+author's actor with the record's own `counter`. A `resolve` does not advance anything: its `vector` is the merge of the
+parents' vectors, and it carries the winner's content so that it stands alone. `winner` and every copy's `of` name
+**origin versions** - `put` records holding the content - not intermediate resolves; no copy is of the winner; copy
+paths are unique. `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<ref> parents)`.
 
 ## 3. Merkle tree (RFC 9162, section 2.1)
 
@@ -112,3 +113,56 @@ Batch header (fields as in section 2, its own tag space, all required):
   `i` has counter `firstCounter + i`, and the Merkle root of the records equals `root`.
 - A record kept alone (after compaction) is valid with its batch header, the signature and its inclusion proof.
 - Two valid records with the same `(replicaId, epoch, counter)` and different encodings prove a clone (PLAN.md 5).
+
+## 5. Meaning (rules every replica applies the same way)
+
+The state of a folder is a **pure function of the set of valid records** a replica holds: the order they arrived in
+never matters. A replica recomputes it from the set; it never keeps a result that another arrival order would not give.
+
+### 5.1 Vectors
+
+`a` dominates `b` when every actor's counter in `a` is >= the one in `b` and they differ. Equal vectors are the same
+causal point. Otherwise they are concurrent. `merge(a, b)` takes the larger counter of every actor.
+
+### 5.2 Policy: who may write
+
+Inputs: the folder's genesis owner (a principal, given with the folder) and a `principalOf(replicaId)` mapping
+(verified device bindings; a replica without one is its own principal).
+
+- **Owners**: the genesis owner, plus the subject of every accepted `acl` with the owner bit.
+- **Writers**: owners, plus the subject of every accepted `acl` that **ever** granted write. Write rights only grow;
+  they are taken away by cutoffs, never by a later `acl` alone.
+- **Cutoff of an actor**: exists only if an owner published a `cutoff` for it; its limit is then the **maximum** of the
+  limits of all accepted cutoffs for it by writers other than the actor's own principal. A writer that learns of an
+  owner's cutoff publishes its own with the highest counter of that actor it had accepted, so every change some honest
+  replica took survives everywhere, and nothing later does.
+- **Close**: an actor's `close` ends its epoch at `limit`; with two closes (a clone), the smaller limit counts.
+- A record is **accepted** when its author's principal is a writer (an owner, for `acl`), its counter is within the
+  author's cutoff and close (if any), and - for `cutoff` and `acl` - the same holds for the author. `close` needs only
+  that its author is the actor it closes. These rules refer to each other; a replica iterates them to a fixed point.
+
+### 5.3 Heads of a path
+
+The accepted `put`, `delete` and `resolve` records of a path form its versions. The **heads** are those no other version
+dominates; versions with equal vectors are all heads. One head, or several with the same content (type, size, flags,
+sha256), is a settled path. Otherwise the path is **in conflict**.
+
+### 5.4 Conflicts
+
+Every head has an **origin**: itself for a `put` or `delete`, its `winner` for a `resolve`. Heads are ordered by:
+rank (directory 3, file 2, deleted 1), then `mtime`, then the origin's `replicaId`, `epoch` (bytewise) and `counter`,
+then the SHA-256 of the record's encoding; the largest wins. So an edit beats a delete, a directory beats a file, and
+the outcome depends only on the set of heads.
+
+Every losing head whose content is a file becomes a **conflict copy** of its origin:
+
+- `copyId = SHA-256("hromada-sync/1 copy" 0x00 || folderId || string path || ref origin)`;
+- the copy's path is the original's directory plus `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<first 6 hex of
+  copyId><ext>`, where the time is the origin's `mtime` in UTC and `<ext>` is the last `.`-suffix of the name (none for
+  names without one or starting with their only dot);
+- until some replica records it, the copy is a **virtual** head of that path with an empty vector, so any real record
+  there (the resolver's `put` of the copy, a later edit or delete) supersedes it.
+
+A writer that sees a conflict publishes a `resolve` (parents: the heads; winner: the winning origin; the winner's content;
+`vector`: the merge of the heads) together with a `put` for each copy. Equal resolutions from different writers have equal
+vectors and content and settle as one.
