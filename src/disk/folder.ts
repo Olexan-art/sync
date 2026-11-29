@@ -253,6 +253,11 @@ export class SyncFolder {
     return { before, after: bytes.length };
   }
 
+  /** Where chunks this replica lacks come from (the transport sets it). */
+  useFetch(fetch: FolderOptions["fetch"]): void {
+    (this.o as { fetch?: FolderOptions["fetch"] }).fetch = fetch;
+  }
+
   /** Takes records and stubs from a peer and keeps them. */
   async receive(records: Parameters<Replica["receiveRecords"]>[0], stubs: Parameters<Replica["receiveStubs"]>[0] = []): Promise<number> {
     const n = this.replica.receiveRecords(records) + this.replica.receiveStubs(stubs);

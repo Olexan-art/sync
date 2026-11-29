@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0 - 2026-11-29
+
+Replicas meet over a [hromada](https://github.com/Olexan-art/hromada) mesh.
+
+- `linkFolder(folder, mesh, options)` and `SyncLink`: four calls over the mesh's encrypted connections (SPEC 6) - a
+  hello that binds a mesh device to the replica key it proves (signed over mesh, folder, replica and device, so it
+  cannot be forged or replayed from another device), the index paged by what the caller already holds, chunks from the
+  peers that hold them, and a poke after a local change. `syncNow()` scans, pulls, applies and tells the peers.
+- Only owners and replicas granted read, write or owner are served; a mesh member without a grant gets nothing.
+- A member that appears is pulled from at once with hromada 5.6 (`mesh.onMembers`); with 5.5 the link polls.
+- `Replica.coverage()`, `Policy.readers`, `SyncFolder.useFetch()`.
+- `hromada` (>= 5.5) is an optional peer dependency: only the transport needs it.
+- Example 06 runs two replicas over a real mesh; five network tests, each security one checked to fail when its guard
+  is removed.
+
 ## 0.3.2 - 2026-11-29
 
 - **Security: the reserved paths of 0.3.1 could be reached by another spelling.** On case-insensitive disks (NTFS,

@@ -1,7 +1,7 @@
 # Security
 
-**Status: 0.3 - real folders, no network code yet.** There is nothing to attack over a network today. This file
-states the model the engine and the disk layer already enforce, and their limits.
+**Status: 0.4 - real folders over a hromada mesh.** This file states the model the engine, the disk layer and the
+transport enforce, and their limits.
 
 ## What the engine enforces
 
@@ -32,10 +32,20 @@ states the model the engine and the disk layer already enforce, and their limits
 - **What is ignored stays local.** A file that becomes ignored is forgotten by this replica, never deleted on others;
   nothing ignored here is written from a record.
 
+## What the transport enforces
+
+- Encryption and device identity come from [hromada](https://github.com/Olexan-art/hromada) (Noise XX, AES-256-GCM,
+  signed credentials): only members of the mesh connect at all.
+- A hello binds a mesh device to a replica only with that replica key's signature over the mesh, folder, replica and
+  the device itself: a member cannot pass for another replica, nor replay another device's hello.
+- The index and chunks are served only to a device bound to an owner or a replica granted read, write or owner; a
+  revoked replica gets nothing written after the revoke reaches the replica it asks.
+- Everything received is checked as before: record signatures and proofs by the engine, chunk hashes by the folder.
+  A peer can withhold or delay, not forge.
+
 ## Not yet, by design of the stages
 
-- Transport encryption and device identity come from [hromada](https://github.com/Olexan-art/hromada) (Noise XX,
-  AES-256-GCM, signed credentials) at stage 0.4; the binding of a replica key to a device is checked there.
+- Slot attestation: the principal is the replica key; a device removed from the mesh is cut off by hromada.
 - A local process that can already write into the folder (and could swap a directory between the check and the
   write) is outside the threat model, as PLAN.md says.
 - A guest keeps whatever it already copied; nothing can delete it remotely.

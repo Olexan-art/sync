@@ -1,6 +1,6 @@
 {
   "name": "@hromada/sync",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Peer-to-peer folder sync as a Node.js library, over the hromada encrypted mesh: three folder modes, conflict copies that never lose data, a trash, a watcher, explain() for every decision.",
@@ -46,6 +46,7 @@
   "devDependencies": {
     "@biomejs/biome": "2.6.6",
     "@types/node": "24.19.2",
+    "hromada": "5.5.0",
     "tsx": "4.20.6",
     "typescript": "7.0.2"
   },
@@ -66,5 +67,13 @@
   },
   "dependencies": {
     "@hromada/recpack": "1.12.0"
+  },
+  "peerDependencies": {
+    "hromada": ">=5.5.0"
+  },
+  "peerDependenciesMeta": {
+    "hromada": {
+      "optional": true
+    }
   }
 }

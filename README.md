@@ -5,15 +5,15 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/sync/blob/main/LICENSE)
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
 [![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
-[![status](https://img.shields.io/badge/status-0.3%20disk%2C%20no%20network%20yet-orange)](PLAN.md)
+[![status](https://img.shields.io/badge/status-0.4%20over%20the%20mesh-orange)](PLAN.md)
 
 English · [Українська](README.uk.md) · [Docs and examples](https://hromada.pages.dev/sync/)
 
-> **Status: 0.3 - real folders on disk, no network yet.** The engine decides, on every machine alike, what a folder
+> **Status: 0.4 - real folders over a hromada mesh.** The engine decides, on every machine alike, what a folder
 > contains, who may change it and how conflicts end; `SyncFolder` keeps a real folder in step with it - scan, atomic
-> replace with a journal, trash, ignore rules, safety stops. Replicas exchange records and chunks through your code
-> today; the transport over the [hromada](https://github.com/Olexan-art/hromada) mesh is stage 0.4 ([PLAN.md](PLAN.md)).
-> Not on npm yet.
+> replace with a journal, trash, ignore rules, safety stops; `linkFolder` carries it between the members of a
+> [hromada](https://github.com/Olexan-art/hromada) mesh. Folder modes, invitations and the CLI come next
+> ([PLAN.md](PLAN.md)). Not on npm yet.
 
 <img alt="Two laptops edit the same file offline; when they meet both keep the same winner and the other version as a copy" src="https://raw.githubusercontent.com/Olexan-art/sync/main/docs/demo.gif">
 
@@ -37,7 +37,7 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## How it was tested
 
-- 74 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 81 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -46,15 +46,17 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 - **Real folders** (0.3): a crash injected at every step of a file replace, a full disk, files changing while read,
   links, reserved names, case collisions, a torn log, a copied folder; and **a disk fuzz** - three real folders taking
   random edits, deletes, syncs, exchanges and restarts converge with every written content kept (200 worlds clean).
+- **Over a real mesh** (0.4): two replicas editing, a member with no grant, a late joiner, a forged and a replayed
+  hello, a revoked replica - each security test checked to fail when its guard is removed.
 
 ```sh
-npm ci && npm run build && npm test             # 74 tests: unit, disk with injected faults, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 81 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
 ## Examples you can run
 
-[examples/](examples/): five whole programs of about 30 lines, run by the tests on every change.
+[examples/](examples/): six whole programs of about 30 lines, run by the tests on every change.
 
 | File | What it shows |
 |---|---|
@@ -63,6 +65,7 @@ FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 | [03-revoke-a-laptop.mjs](examples/03-revoke-a-laptop.mjs) | A lost laptop revoked: what it wrote before stays, its stolen key cannot write |
 | [04-restore-from-backup.mjs](examples/04-restore-from-backup.mjs) | A machine restored from an old backup edits offline: no version is overwritten |
 | [05-two-real-folders.mjs](examples/05-two-real-folders.mjs) | Two real folders: files and folders arrive, an edit on both keeps both, a delete goes to the trash |
+| [06-over-the-mesh.mjs](examples/06-over-the-mesh.mjs) | Two members of a hromada mesh: a file and its edit travel over the encrypted connections |
 
 ```js
 import { Replica, replicaKey, RIGHTS } from "@hromada/sync";
@@ -71,6 +74,17 @@ home.write("notes.md", { type: "file", size, mtime, sha256, chunks });
 home.flush();                                   // signed batches to send
 work.receiveRecords(home.records());            // verified and merged, in any order
 work.view();                                    // Map path -> entry, the same on every machine
+```
+
+Over a mesh, a real folder on each machine:
+
+```js
+import { joinMesh } from "hromada/mesh";
+import { SyncFolder, linkFolder } from "@hromada/sync";
+const mesh = await joinMesh(invite, { name: "pc" });
+const docs = await SyncFolder.join("/home/me/docs", { meshId: new TextEncoder().encode(mesh.id), folderId, owner });
+const link = linkFolder(docs, mesh, { every: 5000 }); // pulls from members as they come, syncs every 5 s
+await link.syncNow();                                 // or right now
 ```
 
 ## Documents

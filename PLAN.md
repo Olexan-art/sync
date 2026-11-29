@@ -309,7 +309,7 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 | **0.2** | **Simulation**: 3-5 replicas, simulated network, offline/online, forwarding, every scenario of section 17, fuzz | fuzz green and stable |
 | **0.2.1** | **Hardening** (done): a copy never replaces what stands at its name, 16-hex copy ids, batch and pending limits, adversarial revocation tests, the revocation guarantee's edge written down | tests and fuzz green |
 | **0.3** | **Real disk** (done): scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
-| **0.4** | **hromada**: hello, index, blocks; two real machines; hromada 5.6 (member event, slot attestation, revoke); slot reachability | examples 01 and 05 |
+| **0.4** | **hromada** (done): hello, index, chunks, poke over a real mesh; hromada 5.6 member event | example 06 over a real mesh |
 | **0.5** | modes and rights, ACL, `until` and cutoffs, invitations, forwarding through a third machine, many sources | examples 02, 03, 06 |
 | **0.6** | adaptive watcher, hashing worker, small-file batches, benchmark and memory budget | the 100 000-file goals |
 | **0.7** | CLI, `explain`/`preview`, MCP with confirmations, disk limits, metrics, CI on 6 machines | all green, example 04 |
@@ -329,6 +329,18 @@ Left for 0.3.x: the GC floor that folds old vector entries (vectors still grow b
 a path); `prune` records for trash retention (retention is local and silent today); names stored in NFD on a Linux
 disk (the scan reads them as NFC and cannot reopen them); setting the recorded mtime on written files.
 
+## 18b. What 0.4 delivered, and what it left
+
+Delivered: `linkFolder(folder, mesh)` (SPEC 6) - a hello that binds a mesh device to the replica key it proves, the
+index by per-actor coverage in pages, chunks fetched from the peers that hold them, a poke after a local change, a pull
+from every member that appears (hromada 5.6 `mesh.onMembers`, polling on 5.5); reading limited to owners and principals
+with read, write or owner; tests on real meshes in one process: two replicas editing, a member with no grant, a late
+joiner, a forged and a replayed hello, a revoked replica.
+
+Left: slot attestation (the principal is still the replica key; a member removed from the mesh loses its connection,
+which is what cuts it off today); the index re-sorts every record it holds on each page (fine at 0.4 sizes, made
+incremental at 0.6); the per-device modes and the `syncFolder(mesh, ...)` API of section 15 (0.5).
+
 ## 19. Not in v1
 
 Symlinks, ACLs and xattrs (only the exec bit travels); `fileId` and a `move` operation (field reserved); an untrusted
@@ -337,8 +349,8 @@ phones; a tray GUI; encoding names that are impossible on an OS.
 
 ## 20. Open questions and risks
 
-1. Whether extra hromada slots are reachable - checked at 0.4.
-2. How today's `revoke` treats slots - checked at 0.4, fixed in 5.6 if needed.
+1. Whether extra hromada slots are reachable - still open: 0.4 binds a replica to one mesh device; slots wait for 0.5.
+2. How today's `revoke` treats slots - open with 1; removing a member from the mesh cuts its connection.
 3. The memory budget at 100 000 files - measured at 0.6; the index moves partly to disk if needed.
 4. Unstable inodes on FAT/exFAT - an extra rescan, never data loss.
 5. The cost of ed25519 and Merkle on a large first scan - measured at 0.6.

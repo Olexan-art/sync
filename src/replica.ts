@@ -130,6 +130,27 @@ export class Replica {
     return this.state().usable.get(actorKey(actor)) ?? 0;
   }
 
+  /** How far this replica holds every actor it knows without a gap: what to ask a peer for after (the cursor). */
+  coverage(): Record<string, number> {
+    const counters = new Map<string, Set<number>>();
+    const add = (k: string) => {
+      const i = k.lastIndexOf(":");
+      const a = k.slice(0, i);
+      const set = counters.get(a) ?? new Set<number>();
+      set.add(Number(k.slice(i + 1)));
+      counters.set(a, set);
+    };
+    for (const k of this.store.keys()) add(k);
+    for (const k of this.stubStore.keys()) add(k);
+    const out: Record<string, number> = {};
+    for (const [a, cs] of counters) {
+      let n = 0;
+      while (cs.has(n + 1)) n++;
+      out[a] = n;
+    }
+    return out;
+  }
+
   /** How far this replica holds an actor without a gap (records and stubs). */
   heldPrefix(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
     const prefix = actorKey(actor) + ":";

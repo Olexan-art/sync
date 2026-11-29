@@ -73,6 +73,8 @@ export interface Policy {
   demoted: Set<string>;
   /** How far the records of each actor of a revoked or demoted principal count (absent: none of them). */
   cutoffs: Map<string, number>;
+  /** Who may read the folder's records and chunks: owners, and principals whose current acl gives read, write or owner. */
+  readers: Set<string>;
   /** Rounds the fixed point took (it always converges: what it accepts and every limit only grow). */
   rounds: number;
 }
@@ -151,6 +153,7 @@ export function computePolicy(f: Folder, all: readonly Held[]): { policy: Policy
   };
   let accepted = 0;
   let rounds = 0;
+  let nextReaders = new Set(owners);
   for (rounds = 1; rounds <= 10_000; rounds++) {
     const bySubject = new Map<string, Held[]>();
     const nextWriters = new Set(everOwners);
@@ -163,9 +166,12 @@ export function computePolicy(f: Folder, all: readonly Held[]): { policy: Policy
       bySubject.set(subject, [...(bySubject.get(subject) ?? []), h]);
     }
     const nextRevoked = new Set<string>();
+    nextReaders = new Set(owners);
     for (const [subject, hs] of bySubject) {
+      const heads = aclHeads(hs);
+      if (heads.every((x) => (x.rec.rights ?? 0) & (RIGHTS.read | RIGHTS.write | RIGHTS.owner))) nextReaders.add(subject);
       if (subject === f.owner) continue;
-      if (aclHeads(hs).some((x) => !((x.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)))) nextRevoked.add(subject);
+      if (heads.some((x) => !((x.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)))) nextRevoked.add(subject);
     }
     const limited = new Set([...nextRevoked, ...demoted]);
     const next = new Map(limits); // limits only grow
@@ -189,7 +195,7 @@ export function computePolicy(f: Folder, all: readonly Held[]): { policy: Policy
     if (same) break;
   }
   if (rounds > 10_000) throw new Error("computePolicy did not converge"); // cannot happen: everything it accepts only grows
-  const policy: Policy = { owners, writers, revoked, demoted, cutoffs: limits, rounds };
+  const policy: Policy = { owners, writers, revoked, demoted, readers: nextReaders, cutoffs: limits, rounds };
   return { policy, ok: okIn };
 }
 

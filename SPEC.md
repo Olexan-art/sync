@@ -239,3 +239,36 @@ free name, `<id>-2`, `<id>-3`... (a rare extra copy, never a loss) (parents: the
 winning origin; the winner's content; `vector`: the merge of the heads plus its own entry). The order matters: a cutoff or a close keeps a
 prefix of an author's records, so a resolve that counts always comes with the copies it relies on. Equal resolutions from different writers carry the same content, so
 they settle as one (5.3).
+
+## 6. Over a hromada mesh
+
+Replicas talk over a [hromada](https://github.com/Olexan-art/hromada) mesh: hromada authenticates every member device
+and encrypts every connection; sync adds four calls, served once per mesh and addressed to a folder by its id (32 hex).
+Bodies are JSON; byte strings are base64. Everything else on the wire is hromada's and does not change.
+
+**Hello** (`pvm-sync-hello`, `{folder, replica, sig}` -> `{replica, sig}`). Each side proves which replica of the
+folder it runs: `sig` is the replica key's ed25519 signature of
+
+    "hromada-sync/1 hello" 0x00 || utf8 meshId || 0x00 || folderId || replicaId || utf8 dev
+
+where `dev` is the mesh device of the signer, as hromada authenticates it. The receiver checks the signature against
+the device the call came from, so a hello cannot be forged by a member without the replica key and cannot be replayed
+from another device. The answer is the same proof the other way. A device is bound to the replica it proved; every
+other call checks that binding.
+
+**Index** (`pvm-sync-index`, `{folder, have}` -> `{items, more}`). `have` maps an actor (`actorKey`) to the highest
+counter the caller holds without a gap (records and stubs). The answer is the records and stubs past those counters,
+each one log frame (records with their proofs), records in counter order so they count as they arrive (5.0); a page
+holds at most 4 MiB of frames and `more` says another page follows. Served only to a device bound to a replica that
+may read: an owner, or a principal whose current `acl` heads all give read, write or owner. Records are signed by
+their authors, so any replica serves everything it holds: a third machine forwards without being trusted.
+
+**Chunk** (`pvm-sync-chunk`, `{folder, sha}` -> `{data}`, `data` null when absent). The content of one chunk by its
+SHA-256, under the same rule as the index. The receiver checks the hash before it uses the bytes.
+
+**Poke** (`pvm-sync-poke`, `{folder}` -> `{}`). "I recorded something": the callee pulls from the caller and applies.
+Ignored from a device without a binding.
+
+A link pulls from every member it has not met yet when the member list changes (hromada 5.6 `mesh.onMembers`, or by
+polling on older versions), and on `syncNow()`: scan, pull from every member, apply, poke the peers if anything was
+recorded.
