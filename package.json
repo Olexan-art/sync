@@ -1,6 +1,6 @@
 {
   "name": "@hromada/sync",
-  "version": "0.0.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Peer-to-peer folder sync as a Node.js library, over the hromada encrypted mesh: three folder modes, conflict copies that never lose data, a trash, a watcher, explain() for every decision.",
@@ -10,7 +10,7 @@
     "type": "git",
     "url": "git+https://github.com/Olexan-art/sync.git"
   },
-  "homepage": "https://hromada.pages.dev/",
+  "homepage": "https://hromada.pages.dev/sync/",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
@@ -24,7 +24,12 @@
   "files": [
     "dist",
     "README.md",
+    "README.uk.md",
+    "PLAN.md",
     "SPEC.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "examples",
     "LICENSE",
     "NOTICE"
   ],
@@ -55,5 +60,8 @@
     "conflict-resolution",
     "version-vector",
     "merkle"
-  ]
+  ],
+  "bugs": {
+    "url": "https://github.com/Olexan-art/sync/issues"
+  }
 }
