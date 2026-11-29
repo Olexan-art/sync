@@ -33,6 +33,7 @@ function demoShop() {
     if (req.url === "/sitemap.xml") return res.end(`<?xml version="1.0"?><urlset>${Array.from({ length: 500 }, (_, i) => `<url><loc>${base}/product/${i + 1}</loc></url>`).join("")}</urlset>`);
     const m = /^\/product\/(\d+)$/.exec(req.url);
     if (!m) return res.writeHead(404).end();
+    if (day === 2 && m[1] === "99") return res.writeHead(503).end(); // a server busy on day 2: not a change, not a lost price
     res.end(`<html><head>${product(Number(m[1])).map((b) => `<script type="application/ld+json">${JSON.stringify(b)}</script>`).join("")}</head><body>...</body></html>`);
   });
   return new Promise((ok) => server.listen(0, "127.0.0.1", () => ok({ sitemap: `http://127.0.0.1:${server.address().port}/sitemap.xml`, nextDay: () => (day = 2), close: () => server.close() })));
@@ -59,7 +60,9 @@ async function crawl(urls) {
   await Promise.all(Array.from({ length: 4 }, async () => { // at most 4 requests at a time: polite to any site
     while (next < urls.length) {
       const i = next++, u = new URL(urls[i]);
-      pages[i] = { url: u.pathname + u.search, ld: await get(urls[i]).then(jsonLd, () => []) };
+      // one retry; a page still not reached is marked, so it never reads as "no JSON-LD" (a slow page would alert)
+      const ld = await get(urls[i]).catch(() => get(urls[i])).then(jsonLd, () => null);
+      pages[i] = ld ? { url: u.pathname + u.search, ld } : { url: u.pathname + u.search, ld: [], failed: true };
     }
   }));
   return pages;
@@ -91,7 +94,7 @@ const urls = await pageUrls(sitemap, limit);
 const day1 = await crawl(urls);
 const raw = Buffer.byteLength(JSON.stringify(day1.map((p) => p.ld)));
 const rep = repeats(day1);
-console.log(`crawler: ${day1.length} pages, ${day1.filter((p) => p.ld.length).length} with JSON-LD, ${kb(raw)} as JSON`);
+console.log(`crawler: ${day1.length} pages, ${day1.filter((p) => p.ld.length).length} with JSON-LD, ${kb(raw)} as JSON${day1.some((p) => p.failed) ? `, ${day1.filter((p) => p.failed).length} not reached` : ""}`);
 console.log(`repeats: ${kb(rep.bytes)} (${Math.round((100 * rep.bytes) / Math.max(raw, 1))}%) are blocks seen on many pages${rep.top ? ` - ${rep.top}: say them once, with an @id` : ""}`);
 
 // the two machines: a crawler (a server, say) and a laptop, members of one mesh; the laptop may read the folder
@@ -113,7 +116,10 @@ console.log(`laptop: catalog.rpk arrived over the mesh, ${laptopDay1.length} pag
 
 // ---- day 2: crawl again; only the pages that changed travel, as one small diff ----
 shop?.nextDay();
-const day2 = await crawl(urls);
+// a page not reached today keeps yesterday's record: a timeout is not a change, and not a lost price
+const fresh = await crawl(urls);
+const day2 = fresh.map((p, i) => (p.failed ? day1[i] : p));
+if (fresh.some((p) => p.failed)) console.log(`day 2: ${fresh.filter((p) => p.failed).length} pages not reached, kept as on day 1`);
 const changes = day2.flatMap((p, i) => { const d = patch(day1[i], p, { deep: true }); return Object.keys(d).length ? [{ i, d }] : []; });
 const size2 = save(join(dirC, "diff-day2.rpk"), changes);
 console.log(`day 2 diff: diff-day2.rpk ${kb(size2)} (${changes.length} of ${day2.length} pages changed) - the only file that travels`);
