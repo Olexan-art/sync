@@ -3,13 +3,12 @@
 **Peer-to-peer синхронізація папок як бібліотека для Node.js: без сервера, без хмари, без акаунта - і без жодної
 втраченої прийнятої версії.**
 
-[English](README.md) · Українська · [Документація і приклади](https://hromada.pages.dev/sync/)
+[![npm](https://img.shields.io/npm/v/%40hromada%2Fsync)](https://www.npmjs.com/package/@hromada/sync)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/sync/blob/main/LICENSE)
+[![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
+[![deps](https://img.shields.io/badge/dependencies-1%20(recpack)-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
 
-> **Стан: 0.4 - справжні теки через мережу hromada.** Рушій однаково на кожній машині вирішує, що лежить у
-> папці, хто може її змінювати і чим закінчуються конфлікти; `SyncFolder` тримає справжню теку в такому стані -
-> сканування, атомарна заміна з журналом, кошик, правила ігнору, запобіжники; `linkFolder` переносить її між
-> учасниками мережі [hromada](https://github.com/Olexan-art/hromada). Режими папок, запрошення і CLI - далі
-> ([PLAN.md](PLAN.md)). На npm: `npm install @hromada/sync` (до 1.0 API може змінюватись).
+[English](https://github.com/Olexan-art/sync/blob/main/README.md) · Українська · [Документація і приклади](https://hromada.pages.dev/sync/)
 
 <img alt="Два ноутбуки офлайн змінюють той самий файл; коли зустрічаються, на обох той самий переможець і копія іншої версії" src="https://raw.githubusercontent.com/Olexan-art/sync/main/docs/demo.gif">
 
@@ -17,6 +16,11 @@
 [recpack](https://github.com/Olexan-art/recpack) компактно пакує дані, **sync** тримає папки однаковими. Вона задумана
 **бібліотекою**: кілька рядків, і синхронізована папка є у вашому
 Node-сервісі, а `explain()` (етап 0.7) пояснюватиме кожне рішення.
+
+## Стан
+
+Версія 0.4: справжні теки синхронізуються між учасниками мережі hromada. Режими папок, запрошення і CLI - далі
+([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); до 1.0 API може змінюватись.
 
 ## Що гарантує рушій
 

@@ -2,18 +2,12 @@
 
 **Peer-to-peer folder sync as a Node.js library: no server, no cloud, no account - and no accepted version lost.**
 
+[![npm](https://img.shields.io/npm/v/%40hromada%2Fsync)](https://www.npmjs.com/package/@hromada/sync)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/sync/blob/main/LICENSE)
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
-[![npm](https://img.shields.io/npm/v/@hromada/sync)](https://www.npmjs.com/package/@hromada/sync)
-[![status](https://img.shields.io/badge/status-0.4%20over%20the%20mesh-orange)](PLAN.md)
+[![deps](https://img.shields.io/badge/dependencies-1%20(recpack)-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
 
-English · [Українська](README.uk.md) · [Docs and examples](https://hromada.pages.dev/sync/)
-
-> **Status: 0.4 - real folders over a hromada mesh.** The engine decides, on every machine alike, what a folder
-> contains, who may change it and how conflicts end; `SyncFolder` keeps a real folder in step with it - scan, atomic
-> replace with a journal, trash, ignore rules, safety stops; `linkFolder` carries it between the members of a
-> [hromada](https://github.com/Olexan-art/hromada) mesh. Folder modes, invitations and the CLI come next
-> ([PLAN.md](PLAN.md)). On npm: `npm install @hromada/sync` (before 1.0 the API may change).
+English · [Українська](https://github.com/Olexan-art/sync/blob/main/README.uk.md) · [Docs and examples](https://hromada.pages.dev/sync/)
 
 <img alt="Two laptops edit the same file offline; when they meet both keep the same winner and the other version as a copy" src="https://raw.githubusercontent.com/Olexan-art/sync/main/docs/demo.gif">
 
@@ -21,6 +15,11 @@ The third library of the family: [hromada](https://github.com/Olexan-art/hromada
 [recpack](https://github.com/Olexan-art/recpack) packs data compactly, **sync** keeps folders the same. It is meant to
 be **a library**: a few lines put a synced folder into your own Node
 service, and `explain()` (stage 0.7) will say why every decision was made.
+
+## Status
+
+Version 0.4: real folders kept in step between the members of a hromada mesh. Folder modes, invitations and a CLI come
+next ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
 ## What the engine guarantees
 
