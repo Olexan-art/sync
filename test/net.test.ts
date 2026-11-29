@@ -153,3 +153,57 @@ test("net: a revoked replica gets nothing written after the revoke", async (t) =
   for (let i = 0; i < 3; i++) await w.links[1]!.syncNow();
   assert.ok(!existsSync(join(db!, "after.txt")), "nothing new reaches a revoked replica");
 });
+
+test("net: a replica that comes back after the link looked is met with no polling", async (t) => {
+  const w = await world(["a", "b"]);
+  t.after(w.done);
+  if (typeof (w.meshes[0] as { onMembers?: unknown }).onMembers !== "function") return t.skip("hromada before 5.6");
+  const [a, b] = w.folders;
+  const [, db] = w.dirs;
+  a!.replica.grant(b!.replica.principal, RIGHTS.read | RIGHTS.write);
+  await a!.persist();
+  await b!.receive(a!.replica.records(), a!.replica.stubs()); // b knows it may write
+  await fsp.writeFile(join(db!, "x.txt"), "from b");
+  await b!.sync();
+  await w.meshes[1]!.stop(); // b is away when a's link starts
+  // a polls once at the start and then not for an hour: only the mesh's member event can tell it b is back
+  w.links.push(linkFolder(a!, w.meshes[0]!, { pollMs: 3_600_000 }));
+  await new Promise((r) => setTimeout(r, 300));
+  const again = await joinMesh(w.meshes[0]!.createInvite(), { dir: join(await tmp(), "mesh-b2"), name: "b2" });
+  w.meshes[1] = again;
+  w.links.push(linkFolder(b!, again, { pollMs: 3_600_000 }));
+  await until("a holds b's x.txt", () => a!.replica.view().has("x.txt"), 15_000);
+});
+
+test("net: the link listens to mesh.onMembers (hromada 5.6), pulls from a member it hears of, and stops listening on stop", async () => {
+  const dir = await tmp();
+  const meshId = "fake-mesh";
+  const folder = await SyncFolder.create(dir, { meshId: new TextEncoder().encode(meshId) });
+  let listener: ((m: { dev: string }[]) => void) | undefined;
+  let members: { dev: string }[] = [];
+  const called: string[] = [];
+  const mesh = {
+    id: meshId,
+    dev: "me",
+    members: () => members,
+    serve: () => {},
+    call: async (target: string, method: string) => {
+      called.push(target + " " + method);
+      throw new Error("gone");
+    },
+    onMembers(fn: (m: { dev: string }[]) => void) {
+      listener = fn;
+      return () => {
+        listener = undefined;
+      };
+    },
+  };
+  const link = linkFolder(folder, mesh, { pollMs: 3_600_000 });
+  assert.ok(listener, "subscribed");
+  members = [{ dev: "newcomer" }];
+  listener!(members);
+  await until("a hello to the newcomer", () => called.includes("newcomer pvm-sync-hello"), 5000);
+  link.stop();
+  assert.equal(listener, undefined, "unsubscribed on stop");
+  await folder.close();
+});

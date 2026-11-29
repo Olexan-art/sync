@@ -254,7 +254,9 @@ folder it runs: `sig` is the replica key's ed25519 signature of
 where `dev` is the mesh device of the signer, as hromada authenticates it. The receiver checks the signature against
 the device the call came from, so a hello cannot be forged by a member without the replica key and cannot be replayed
 from another device. The answer is the same proof the other way. A device is bound to the replica it proved; every
-other call checks that binding.
+other call checks that binding. The first hello from a device also makes the answering replica pull from it, after a
+hello of its own (the caller binds the answerer only when it reads the answer, which may come after the pull starts):
+whichever side looked first, the two meet.
 
 **Index** (`pvm-sync-index`, `{folder, have}` -> `{items, more}`). `have` maps an actor (`actorKey`) to the highest
 counter the caller holds without a gap (records and stubs). The answer is the records and stubs past those counters,
@@ -270,5 +272,6 @@ SHA-256, under the same rule as the index. The receiver checks the hash before i
 Ignored from a device without a binding.
 
 A link pulls from every member it has not met yet when the member list changes (hromada 5.6 `mesh.onMembers`, or by
-polling on older versions), and on `syncNow()`: scan, pull from every member, apply, poke the peers if anything was
+polling on older versions; a member with no replica of the folder yet is tried again at the next look), and on
+`syncNow()`: scan, pull from every member, apply, poke the peers if anything was
 recorded.

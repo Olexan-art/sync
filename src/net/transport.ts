@@ -73,7 +73,8 @@ export class SyncLink {
     }
     if (links.has(this.folderHex)) throw new SyncError("already_linked", "this folder is linked to this mesh already");
     links.set(this.folderHex, this);
-    this.timer = setInterval(() => void this.tick(), o.pollMs ?? 2000);
+    // the timer serves both: looking at the members and the periodic sync, whichever is more often
+    this.timer = setInterval(() => void this.tick(), Math.min(o.pollMs ?? 2000, o.every || Number.POSITIVE_INFINITY));
     this.timer.unref?.();
     // a member that arrives is pulled from at once, not at the next poll
     if (typeof mesh.onMembers === "function") this.off = mesh.onMembers(() => void this.tick());
@@ -109,7 +110,11 @@ export class SyncLink {
       const fresh = members.filter((d) => !this.known.has(d));
       this.known.clear();
       for (const d of members) this.known.add(d);
-      for (const d of fresh) await this.seq(() => this.pullFrom(d).catch(() => undefined));
+      for (const d of fresh) {
+        await this.seq(() => this.pullFrom(d).catch(() => undefined));
+        // no replica of the folder there yet (its link not started): try again at the next look
+        if (!this.bound.has(d)) this.known.delete(d);
+      }
       if (this.o.every && Date.now() - this.lastSync >= this.o.every) await this.syncNow();
     } catch (e) {
       this.o.onError?.(e);
@@ -135,8 +140,8 @@ export class SyncLink {
 
   // ---------- the calling side ----------
 
-  private async hello(dev: string): Promise<boolean> {
-    if (this.bound.has(dev)) return true;
+  private async hello(dev: string, again = false): Promise<boolean> {
+    if (this.bound.has(dev) && !again) return true;
     const me = hex(this.folder.replica.replicaId);
     const sig = edSign(null, helloMessage(this.mesh.id, this.folderHex, me, this.mesh.dev), this.folder.replica.identity.key.priv);
     let r: unknown;
@@ -152,8 +157,8 @@ export class SyncLink {
   }
 
   /** Takes every record and stub `dev` has that this replica lacks, page by page. */
-  async pullFrom(dev: string): Promise<number> {
-    if (!(await this.hello(dev))) return 0;
+  async pullFrom(dev: string, helloAgain = false): Promise<number> {
+    if (!(await this.hello(dev, helloAgain))) return 0;
     let total = 0;
     for (let page = 0; page < 10_000; page++) {
       const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have: this.folder.replica.coverage() }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
@@ -195,7 +200,11 @@ export class SyncLink {
   answerHello(dev: string, body: Record<string, unknown>): unknown {
     if (!isHex(body.replica, 64) || typeof body.sig !== "string") throw new SyncError("bad_hello");
     if (!verifyHello(this.mesh.id, this.folderHex, body.replica as string, dev, unb64(body.sig))) throw new SyncError("bad_hello", "the signature does not prove the replica key");
+    const first = !this.bound.has(dev);
     this.bound.set(dev, body.replica as string);
+    // a replica of this folder just proved itself: take what it has too (it may have come up after this link looked)
+    // with a hello of its own first: the caller binds this device only when it reads the answer, which may come later
+    if (first && !this.stopped) void this.seq(() => this.pullFrom(dev, true).catch(() => undefined));
     const me = hex(this.folder.replica.replicaId);
     const sig = edSign(null, helloMessage(this.mesh.id, this.folderHex, me, this.mesh.dev), this.folder.replica.identity.key.priv);
     return { replica: me, sig: b64(sig) };

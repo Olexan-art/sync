@@ -9,11 +9,12 @@ Replicas meet over a [hromada](https://github.com/Olexan-art/hromada) mesh.
   cannot be forged or replayed from another device), the index paged by what the caller already holds, chunks from the
   peers that hold them, and a poke after a local change. `syncNow()` scans, pulls, applies and tells the peers.
 - Only owners and replicas granted read, write or owner are served; a mesh member without a grant gets nothing.
-- A member that appears is pulled from at once with hromada 5.6 (`mesh.onMembers`); with 5.5 the link polls.
+- A member that appears is pulled from at once with hromada 5.6 (`mesh.onMembers`); with 5.5 the link polls. A
+  replica that proves itself with a first hello is pulled from too, so two links meet whichever started first.
 - `Replica.coverage()`, `Policy.readers`, `SyncFolder.useFetch()`.
 - `hromada` (>= 5.5) is an optional peer dependency: only the transport needs it.
-- Example 06 runs two replicas over a real mesh; five network tests, each security one checked to fail when its guard
-  is removed.
+- Example 06 runs two replicas over a real mesh; seven network tests, each security one and the member event checked
+  to fail when their code is removed.
 
 ## 0.3.2 - 2026-11-29
 

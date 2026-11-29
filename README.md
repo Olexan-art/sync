@@ -37,7 +37,7 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## How it was tested
 
-- 81 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 83 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -50,7 +50,7 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
   hello, a revoked replica - each security test checked to fail when its guard is removed.
 
 ```sh
-npm ci && npm run build && npm test             # 81 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 83 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 

@@ -335,7 +335,7 @@ Delivered: `linkFolder(folder, mesh)` (SPEC 6) - a hello that binds a mesh devic
 index by per-actor coverage in pages, chunks fetched from the peers that hold them, a poke after a local change, a pull
 from every member that appears (hromada 5.6 `mesh.onMembers`, polling on 5.5); reading limited to owners and principals
 with read, write or owner; tests on real meshes in one process: two replicas editing, a member with no grant, a late
-joiner, a forged and a replayed hello, a revoked replica.
+joiner, a replica coming back, a forged and a replayed hello, a revoked replica, the member event.
 
 Left: slot attestation (the principal is still the replica key; a member removed from the mesh loses its connection,
 which is what cuts it off today); the index re-sorts every record it holds on each page (fine at 0.4 sizes, made
