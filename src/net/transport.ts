@@ -85,6 +85,7 @@ export class SyncLink {
   stop(): void {
     this.stopped = true;
     if (this.timer) clearInterval(this.timer);
+    if (this.retryTimer) clearTimeout(this.retryTimer);
     this.off?.();
     served.get(this.mesh)?.delete(this.folderHex);
   }
@@ -110,17 +111,36 @@ export class SyncLink {
       const fresh = members.filter((d) => !this.known.has(d));
       this.known.clear();
       for (const d of members) this.known.add(d);
+      let unmet = false;
       for (const d of fresh) {
-        await this.seq(() => this.pullFrom(d).catch(() => undefined));
-        // no replica of the folder there yet (its link not started): try again at the next look
-        if (!this.bound.has(d)) this.known.delete(d);
+        const ok = await this.seq(() => this.pullFrom(d).then(() => this.bound.has(d), () => false));
+        // no replica of the folder there yet (its link not started), or the pull failed: not met, try again
+        if (!ok) {
+          this.known.delete(d);
+          unmet = true;
+        }
       }
+      // a hello can fail for a moment (a connection replaced, the other link not started yet): look again soon, then
+      // less and less often, so a member is met even with no polling and no further member event
+      if (unmet) this.retryLater();
+      else this.retryMs = 0;
       if (this.o.every && Date.now() - this.lastSync >= this.o.every) await this.syncNow();
     } catch (e) {
       this.o.onError?.(e);
     }
   }
   private lastSync = 0;
+  private retryMs = 0;
+  private retryTimer?: ReturnType<typeof setTimeout>;
+  private retryLater() {
+    if (this.retryTimer || this.stopped) return;
+    this.retryMs = Math.min(this.retryMs ? this.retryMs * 2 : 500, this.o.pollMs ?? 2000);
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = undefined;
+      void this.tick();
+    }, this.retryMs);
+    this.retryTimer.unref?.();
+  }
 
   /** Scans the folder, tells the peers, takes what they have, applies it. */
   syncNow(): Promise<SyncReport> {

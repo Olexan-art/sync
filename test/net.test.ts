@@ -175,7 +175,7 @@ test("net: a replica that comes back after the link looked is met with no pollin
   await until("a holds b's x.txt", () => a!.replica.view().has("x.txt"), 15_000);
 });
 
-test("net: the link listens to mesh.onMembers (hromada 5.6), pulls from a member it hears of, and stops listening on stop", async () => {
+test("net: the link listens to mesh.onMembers (hromada 5.6), pulls from a member it hears of, retries one it could not meet, and stops listening on stop", async () => {
   const dir = await tmp();
   const meshId = "fake-mesh";
   const folder = await SyncFolder.create(dir, { meshId: new TextEncoder().encode(meshId) });
@@ -203,6 +203,8 @@ test("net: the link listens to mesh.onMembers (hromada 5.6), pulls from a member
   members = [{ dev: "newcomer" }];
   listener!(members);
   await until("a hello to the newcomer", () => called.includes("newcomer pvm-sync-hello"), 5000);
+  // the hello failed ("gone"): with no polling and no further event the link still tries again, soon
+  await until("a second try", () => called.filter((c) => c === "newcomer pvm-sync-hello").length >= 2, 5000);
   link.stop();
   assert.equal(listener, undefined, "unsubscribed on stop");
   await folder.close();

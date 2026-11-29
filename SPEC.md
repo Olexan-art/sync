@@ -272,6 +272,6 @@ SHA-256, under the same rule as the index. The receiver checks the hash before i
 Ignored from a device without a binding.
 
 A link pulls from every member it has not met yet when the member list changes (hromada 5.6 `mesh.onMembers`, or by
-polling on older versions; a member with no replica of the folder yet is tried again at the next look), and on
+polling on older versions; a member not met yet is tried again after 0.5 s, then twice as long each time, up to the poll interval), and on
 `syncNow()`: scan, pull from every member, apply, poke the peers if anything was
 recorded.
