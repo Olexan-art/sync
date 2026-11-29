@@ -171,7 +171,7 @@ vectors cannot show it (a fork version). The **heads** are the other versions th
 unsettled version dominates; versions with equal vectors are all heads.
 
 **Forks.** When an actor has two different valid records under one `(replicaId, epoch, counter)` (a clone), its fork
-point is the smallest such counter. **All** its `put` and `delete` records are **fork versions** (the first diverging
+point is the smallest such counter. **All** its `put`, `delete` and `resolve` records are **fork versions** (the first diverging
 record of a branch may never have reached anyone, so the real split cannot be told from what arrived): a vector cannot
 tell the branches apart, so no vector dominates them; a fork version stops being a head only when it is settled. One head, or several with the same content (type, size, flags,
 sha256), is a settled path. Otherwise the path is **in conflict**.

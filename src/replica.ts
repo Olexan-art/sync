@@ -7,7 +7,7 @@ import { equalBytes, hex } from "./enc.js";
 import { inclusionPath, leafHash } from "./merkle.js";
 import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type RecordProof, type ReplicaKey, type SignedBatch, type Stub } from "./batch.js";
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
-import { computeState, principalOf, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
+import { computeState, contentKey, principalOf, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
 import { actorKey, bump, merge, refKey } from "./vector.js";
 
 /** A refused operation; `code` says why. */
@@ -226,8 +226,11 @@ export class Replica {
       // the copies first: a cutoff or a close keeps a prefix of an author's records, so a resolve that counts always
       // comes with the copies it relies on (the fuzz lost a version when a revocation fell between them)
       for (const x of c.copies) {
-        const real = this.state().heads.get(x.path)?.some((h) => !h.virtual);
-        if (!real) this.author({ kind: "put", path: x.path, ...contentFields(x.head.content!), vector: this.pathVector(x.path) }, true);
+        // our own copy, even when another writer recorded one: that writer may be revoked later and its copy cut off
+        // (the fuzz lost a version so). Only a copy someone already changed or deleted is left alone - that edit wins.
+        const real = (this.state().heads.get(x.path) ?? []).filter((h) => !h.virtual);
+        const untouched = real.every((h) => contentKey(h.content) === contentKey(x.head.content));
+        if (untouched) this.author({ kind: "put", path: x.path, ...contentFields(x.head.content!), vector: this.pathVector(x.path) }, true);
       }
       this.author({ kind: "resolve", path: c.path, ...contentFields(w), vector: merge(...c.heads.map((h) => h.vector)), parents, winner: c.winner.origin, ...(copies.length ? { copies } : {}) }, true);
     }
@@ -443,7 +446,9 @@ export class Replica {
     if (this.outbox.length) throw new SyncError("unflushed", "flush before taking a snapshot");
     const st = this.state();
     const live = new Set<Stored>();
-    for (const s of this.held()) if (!isDataKind(s.rec.kind)) live.add(s);
+    // only a record that counts and was superseded loses its body; one still waiting (for a lower counter, an epoch it
+    // continues, or a grant) is kept whole - dropping it lost a copy in the fuzz
+    for (const s of this.held()) if (!isDataKind(s.rec.kind) || !st.accepted.has(s)) live.add(s);
     for (const hs of st.heads.values()) for (const h of hs) if (h.held) live.add(h.held as Stored);
     for (const list of this.store.values()) if (list.length > 1) for (const s of list) live.add(s); // clone evidence
     const coverage: Record<string, number> = {};

@@ -303,7 +303,7 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
     const origin: VRef = r.kind === "resolve" ? r.winner! : { replicaId: r.replicaId, epoch: r.epoch, counter: r.counter, hash: h.hash };
     // the whole epoch of a forked actor is suspect: where the branches really split cannot be told from what arrived
     // (a branch's first diverging record may never have left it), so every put and delete of it is a fork version
-    const fork = r.kind !== "resolve" && forks.has(actorKey(r));
+    const fork = forks.has(actorKey(r)); // puts, deletes and resolves alike: a vector cannot tell the branches apart
     const head: Head = { held: h, origin, vector: r.vector!, ...(r.kind === "delete" ? {} : { content: contentOf(r)! }), ...(fork ? { fork: true } : {}) };
     const list = byPath.get(r.path!);
     if (list) list.push(head);
