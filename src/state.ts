@@ -3,7 +3,7 @@
 // the order records arrived in, so replicas holding the same set compute the same state.
 import { createHash } from "node:crypto";
 import { Writer, compareBytes, hex } from "./enc.js";
-import { RIGHTS, type Ref, type SyncRecord, type VRef } from "./record.js";
+import { RIGHTS, resolutionId, type Ref, type SyncRecord, type VRef } from "./record.js";
 import { actorKey, compare, merge, refKey } from "./vector.js";
 import { leafHash } from "./merkle.js";
 
@@ -257,12 +257,26 @@ export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime
 /** The heads among the versions of a path (SPEC 5.3): a version an accepted resolve names as a parent is settled - its
  * fate is recorded there - and is never a head; a fork version is never dominated through vectors (they cannot tell
  * the two branches of one actor apart); any other version is a head unless another one dominates it. */
-function maximal(versions: Head[], named: Set<string>): Head[] {
-  return versions.filter((v) => {
-    if (named.has(exactKey(v.held!.rec, v.held!.hash))) return false;
-    if (v.fork) return true;
-    return !versions.some((w) => w !== v && !named.has(exactKey(w.held!.rec, w.held!.hash)) && compare(v.vector, w.vector) === "before");
+function maximal(versions: Head[], named: Set<string>, byExact: Map<string, Held>): Head[] {
+  // a resolve is also superseded by a version that saw all its parents: resolving those parents is deterministic, so
+  // whoever saw them saw this outcome, whichever replica recorded it (equal resolutions do not supersede each other)
+  const resolution = new Map<Head, { id: string; parents?: Ref[] }>();
+  for (const v of versions) {
+    const r = v.held!.rec;
+    if (r.kind !== "resolve") continue;
+    const ps = r.parents!.map((p) => byExact.get(exactKey(p, p.hash)));
+    resolution.set(v, { id: hex(resolutionId(r.parents!)), ...(ps.every((x) => x) ? { parents: merge(...ps.map((x) => x!.rec.vector ?? [])) } : {}) });
+  }
+  const live = (v: Head) => !named.has(exactKey(v.held!.rec, v.held!.hash));
+  const byVector = versions.filter((v) => live(v) && (v.fork || !versions.some((w) => w !== v && live(w) && compare(v.vector, w.vector) === "before")));
+  // what a version knew: a resolve, its parents (its author entry only makes building on it visible); others, their vector
+  const knew = (v: Head) => resolution.get(v)?.parents ?? v.vector;
+  const out = byVector.filter((v) => {
+    const rv = resolution.get(v);
+    if (v.fork || !rv?.parents) return true;
+    return !byVector.some((w) => w !== v && resolution.get(w)?.id !== rv.id && compare(rv.parents!, knew(w)) === "before" && compare(w.vector, v.vector) !== "before");
   });
+  return out.length ? out : byVector; // never an empty path
 }
 
 function settle(f: Folder, path: string, heads: Head[]): { entry?: Entry; conflict?: Conflict } {
@@ -367,7 +381,21 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
     else byPath.set(r.path!, [head]);
   }
   const heads = new Map<string, Head[]>();
-  for (const [p, vs] of byPath) heads.set(p, maximal(vs, named));
+  const byExact = new Map<string, Held>();
+  for (const h of accepted) byExact.set(exactKey(h.rec, h.hash), h);
+  // a resolve that only re-asserts a winner some other head already replaced (that head saw the winner's origin) takes
+  // no part: its losers have their copies already, and its content was replaced knowingly - re-asserting it brought back
+  // content whose bytes were gone (the disk fuzz found it)
+  const fresh = (hs: Head[]): Head[] => {
+    const keep = hs.filter((h) => {
+      if (h.fork || h.held?.rec.kind !== "resolve") return true;
+      const o = byExact.get(exactKey(h.origin, h.origin.hash))?.rec.vector;
+      if (!o) return true;
+      return !hs.some((w) => w !== h && !w.fork && contentKey(w.content) !== contentKey(h.content) && compare(o, w.vector) === "before");
+    });
+    return keep.length ? keep : hs;
+  };
+  for (const [p, vs] of byPath) heads.set(p, fresh(maximal(vs, named, byExact)));
 
   const view = new Map<string, Entry>();
   const conflicts = new Map<string, Conflict>();

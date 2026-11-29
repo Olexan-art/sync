@@ -185,20 +185,23 @@ export class Replica {
   }
 
   /** A new version of `path` on this replica. A path in conflict is resolved first, so no losing version is lost. */
-  write(path: string, c: NewContent): SyncRecord {
+  write(path: string, c: NewContent, o: { basis?: Ref[] } = {}): SyncRecord {
     this.needWrite();
     this.resolveConflicts(new Set([path]));
     const content = c.type === "dir" ? { type: "dir" as const, mtime: c.mtime } : { type: "file" as const, size: c.size, mtime: c.mtime, sha256: c.sha256, ...(c.chunks?.length ? { chunks: c.chunks } : {}), ...(c.exec ? { exec: true } : {}) };
-    return this.author({ kind: "put", path, ...content, vector: this.pathVector(path) }, true);
+    // basis: the version this content was made from (on a disk: the one the file held). Without it the new version
+    // builds on every head of the path - right for an edit made while looking at the current view, wrong for a file
+    // edited on disk while another version arrived: that one must stay concurrent, not be silently superseded.
+    return this.author({ kind: "put", path, ...content, vector: o.basis ?? this.pathVector(path) }, true);
   }
 
   /** Deletes `path` (it must exist in the view). */
-  remove(path: string): SyncRecord {
+  remove(path: string, o: { basis?: Ref[]; type?: "file" | "dir" } = {}): SyncRecord {
     this.needWrite();
     this.resolveConflicts(new Set([path]));
     const e = this.view().get(path);
-    if (!e) throw new SyncError("not_found", path);
-    return this.author({ kind: "delete", path, type: e.type, vector: this.pathVector(path) }, true);
+    if (!e && !o.type) throw new SyncError("not_found", path);
+    return this.author({ kind: "delete", path, type: o.type ?? e!.type, vector: o.basis ?? this.pathVector(path) }, true);
   }
 
   /** Owners: give `principal` (hex) rights (bits of RIGHTS), optionally until a time. */

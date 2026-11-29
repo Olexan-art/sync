@@ -63,5 +63,8 @@
   ],
   "bugs": {
     "url": "https://github.com/Olexan-art/sync/issues"
+  },
+  "dependencies": {
+    "@hromada/recpack": "1.12.0"
   }
 }

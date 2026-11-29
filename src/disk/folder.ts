@@ -1,0 +1,756 @@
+// A replica on a real folder (stage 0.3, PLAN.md 8): a scan that turns what changed on disk into records, and an apply
+// that turns the folder's state into files - through a journal, a trash and atomic renames, so a crash, a full disk or
+// a file edited at the wrong moment never costs a version. Blocks come from the folder, the trash, or `fetch` (the
+// transport, stage 0.4).
+import { createHash } from "node:crypto";
+import { dirname, join } from "node:path";
+import type { Stats } from "node:fs";
+import { cdcCut } from "@hromada/recpack/archive";
+import { fromHex, hex } from "../enc.js";
+import { replicaKey } from "../batch.js";
+import { checkPath, type Ref } from "../record.js";
+import { Replica, SyncError } from "../replica.js";
+import type { Entry } from "../state.js";
+import { merge } from "../vector.js";
+import { nodeFs, type DiskFs } from "./fs.js";
+import { Ignore } from "./ignore.js";
+import { appendLog, readLog, type LogItem } from "./log.js";
+import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents } from "./paths.js";
+
+/** Chunk sizes: 16 / 64 / 256 KiB around content-defined cuts (recpack's FastCDC), as hromada's drop. */
+export const CHUNKING = { min: 16 * 1024, avg: 64 * 1024, max: 256 * 1024 };
+
+type HexRef = [string, string, number];
+/** What a path held on disk the last time it was in step with the folder's state, and the version that was. */
+export interface DiskEntry {
+  type: "file" | "dir";
+  size: number;
+  mtimeMs: number;
+  /** ctime changes with every write and cannot be set back (utimes sets mtime only): a rewrite of the same size and
+   * mtime is still seen. */
+  ctimeMs?: number;
+  ino: number;
+  exec: boolean;
+  sha256?: string;
+  chunks: [number, string][];
+  /** The vector of the version this content is (what a local edit of it builds on). */
+  vector: HexRef[];
+}
+
+export interface FolderOptions {
+  meshId: Uint8Array;
+  /** Gets a chunk from elsewhere (the transport) when neither the folder nor the trash has it. */
+  fetch?: (sha256: Uint8Array) => Promise<Uint8Array | undefined>;
+  fs?: DiskFs;
+  platform?: NodeJS.Platform;
+  /** Pause when more than `ratio` of the synced files (and more than `min`) were deleted, or changed, in one scan. */
+  mass?: { ratio: number; min: number };
+  /** Go on with a mass change anyway (the person confirmed it). */
+  confirmMass?: boolean;
+  random?: (n: number) => Uint8Array;
+}
+
+export interface SyncReport {
+  recorded: string[];
+  applied: string[];
+  trashed: string[];
+  skipped: { path: string; reason: string }[];
+}
+
+interface Marker {
+  v: 1;
+  folderId: string;
+  meshId: string;
+  owner: string;
+  root: { dev: number; ino: number };
+}
+interface TrashItem {
+  trash: string;
+  path: string;
+  sha256?: string;
+  chunks: [number, string][];
+  time: number;
+}
+interface JournalBegin {
+  id: string;
+  op: "replace" | "trash";
+  target: string;
+  part?: string;
+  trash?: string;
+  sha256?: string;
+}
+
+const STATE = (root: string, f: string) => join(root, STATE_DIR, f);
+const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
+const toHexRefs = (v: readonly Ref[]): HexRef[] => v.map((r) => [hex(r.replicaId), hex(r.epoch), r.counter]);
+const fromHexRefs = (v: readonly HexRef[]): Ref[] => v.map(([a, b, c]) => ({ replicaId: fromHex(a), epoch: fromHex(b), counter: c }));
+const keyOf = (e: { type: "file" | "dir"; size?: number; exec?: boolean; sha256?: string | Uint8Array } | undefined): string => {
+  if (!e) return "none";
+  if (e.type === "dir") return "dir";
+  const s = typeof e.sha256 === "string" ? e.sha256 : hex(e.sha256!);
+  return `file:${e.size ?? 0}:${e.exec ? 1 : 0}:${s}`;
+};
+const sameStat = (a: Stats, b: { size: number; mtimeMs: number; ino: number; ctimeMs?: number }) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && (b.ctimeMs === undefined || a.ctimeMs === b.ctimeMs);
+const depth = (p: string) => p.split("/").length;
+
+export class SyncFolder {
+  readonly replica: Replica;
+  private index = new Map<string, DiskEntry>();
+  private trash: TrashItem[] = [];
+  private written = new Set<string>();
+  private ignore = new Ignore();
+  private caseInsensitive = false;
+  /** A scan's results that could not be hashed calmly (a file being written): left for the next scan. */
+  private constructor(
+    readonly root: string,
+    private readonly o: FolderOptions,
+    private readonly fs: DiskFs,
+    private readonly marker: Marker,
+    replica: Replica,
+    readonly copied: boolean,
+  ) {
+    this.replica = replica;
+  }
+
+  // ---------- opening ----------
+
+  /** Makes `root` (an existing folder) a new synced folder owned by this replica. */
+  static async create(root: string, o: FolderOptions & { folderId?: Uint8Array }): Promise<SyncFolder> {
+    const key = replicaKey();
+    return SyncFolder.init(root, o, o.folderId ?? new Uint8Array(createHash("sha256").update(key.seed).update("folder").digest().subarray(0, 16)), hex(key.replicaId), key.seed);
+  }
+
+  /** Makes `root` a replica of an existing folder (its id and owner come with the invitation). */
+  static async join(root: string, o: FolderOptions & { folderId: Uint8Array; owner: string }): Promise<SyncFolder> {
+    return SyncFolder.init(root, o, o.folderId, o.owner, replicaKey().seed);
+  }
+
+  private static async init(root: string, o: FolderOptions, folderId: Uint8Array, owner: string, seed: Uint8Array): Promise<SyncFolder> {
+    const fs = o.fs ?? nodeFs;
+    const st = await fs.lstat(root);
+    if (!st.isDirectory()) throw new SyncError("not_a_folder", root);
+    try {
+      await fs.lstat(STATE(root, "folder.json"));
+      throw new SyncError("already_synced", root);
+    } catch (e) {
+      if (e instanceof SyncError) throw e;
+    }
+    await fs.mkdir(join(root, STATE_DIR));
+    const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino } };
+    await fs.writeDurable(STATE(root, "key"), new TextEncoder().encode(hex(seed)));
+    await fs.writeDurable(STATE(root, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
+    return SyncFolder.open(root, o);
+  }
+
+  /** Opens a synced folder. Without its marker it refuses to run: an unmounted disk must not look like a folder whose
+   * every file was deleted. */
+  static async open(root: string, o: FolderOptions): Promise<SyncFolder> {
+    const fs = o.fs ?? nodeFs;
+    let marker: Marker;
+    try {
+      marker = JSON.parse(new TextDecoder().decode(await fs.readFile(STATE(root, "folder.json"))));
+    } catch {
+      throw new SyncError("no_marker", `${root} is not a synced folder, or its disk is not there`);
+    }
+    if (marker.meshId !== hex(o.meshId)) throw new SyncError("wrong_mesh", "the folder belongs to another mesh");
+    await lock(fs, root);
+    // copied elsewhere (another disk, a USB stick, a backup put back): a new replica identity, so the copy and the
+    // original never run as one replica (PLAN.md 5)
+    const st = await fs.lstat(root);
+    let seed = fromHex(new TextDecoder().decode(await fs.readFile(STATE(root, "key"))).trim());
+    let copied = false;
+    if (marker.root.ino && st.ino && (marker.root.ino !== st.ino || marker.root.dev !== st.dev)) {
+      seed = replicaKey().seed;
+      copied = true;
+      marker.root = { dev: st.dev, ino: st.ino };
+      await fs.writeDurable(STATE(root, "key"), new TextEncoder().encode(hex(seed)));
+      await fs.writeDurable(STATE(root, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
+    }
+    const replica = new Replica({ meshId: o.meshId, folderId: fromHex(marker.folderId), owner: marker.owner, key: replicaKey(seed), ...(o.random ? { random: o.random } : {}) });
+    const f = new SyncFolder(root, o, fs, marker, replica, copied);
+    await f.load();
+    return f;
+  }
+
+  private async load() {
+    const { items } = await readLog(this.fs, STATE(this.root, "records.log"));
+    const recs = items.filter((x): x is Extract<LogItem, { kind: "record" }> => x.kind === "record");
+    const stubs = items.filter((x): x is Extract<LogItem, { kind: "stub" }> => x.kind === "stub").map((x) => x.stub);
+    this.replica.receiveRecords(recs);
+    this.replica.receiveStubs(stubs);
+    for (const r of recs) this.written.add(hex(sha(r.bytes)));
+    for (const s of stubs) this.written.add("stub:" + hex(s.leaf));
+    this.index = new Map(Object.entries(await this.readJson<Record<string, DiskEntry>>("index.json", {})));
+    this.trash = await this.readJson<TrashItem[]>("trash.json", []);
+    await this.recover();
+    this.caseInsensitive = await this.probeCase();
+  }
+
+  private async readJson<T>(name: string, fallback: T): Promise<T> {
+    try {
+      return JSON.parse(new TextDecoder().decode(await this.fs.readFile(STATE(this.root, name))));
+    } catch {
+      return fallback;
+    }
+  }
+  private writeJson(name: string, v: unknown) {
+    return this.fs.writeDurable(STATE(this.root, name), new TextEncoder().encode(JSON.stringify(v)));
+  }
+
+  private async probeCase(): Promise<boolean> {
+    const probe = STATE(this.root, "CaseProbe");
+    await this.fs.writeDurable(probe, new Uint8Array());
+    let insensitive = false;
+    try {
+      await this.fs.lstat(STATE(this.root, "caseprobe"));
+      insensitive = true;
+    } catch {
+      insensitive = false;
+    }
+    await this.fs.rm(probe);
+    return insensitive;
+  }
+
+  async close(): Promise<void> {
+    await this.persist();
+    await this.fs.rm(STATE(this.root, "lock"));
+  }
+
+  // ---------- records on disk ----------
+
+  /** Signs what was written and appends every record and stub not yet on disk to the log. */
+  async persist(): Promise<void> {
+    this.replica.flush();
+    const items: LogItem[] = [];
+    for (const r of this.replica.records()) {
+      const k = hex(sha(r.bytes));
+      if (!this.written.has(k)) {
+        items.push({ kind: "record", ...r });
+        this.written.add(k);
+      }
+    }
+    for (const s of this.replica.stubs()) {
+      const k = "stub:" + hex(s.leaf);
+      if (!this.written.has(k)) {
+        items.push({ kind: "stub", stub: s });
+        this.written.add(k);
+      }
+    }
+    await appendLog(this.fs, STATE(this.root, "records.log"), items);
+  }
+
+  /** Takes records and stubs from a peer and keeps them. */
+  async receive(records: Parameters<Replica["receiveRecords"]>[0], stubs: Parameters<Replica["receiveStubs"]>[0] = []): Promise<number> {
+    const n = this.replica.receiveRecords(records) + this.replica.receiveStubs(stubs);
+    if (n) await this.persist();
+    return n;
+  }
+
+  // ---------- one cycle ----------
+
+  /** Scans, records local changes, applies the folder's state to disk. `full` hashes every file whatever its size and
+   * times say (an integrity pass: run it now and then, PLAN.md 8). */
+  async sync(o: { full?: boolean } = {}): Promise<SyncReport> {
+    const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+    try {
+      await this.fs.lstat(STATE(this.root, "folder.json"));
+    } catch {
+      throw new SyncError("no_marker", "the folder's marker is gone (disk not there?): paused");
+    }
+    this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+    const disk = await this.scan(report, o.full);
+    await this.record(disk, report);
+    // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere
+    if (this.replica.canWrite()) this.replica.resolveConflicts();
+    await this.persist();
+    await this.apply(disk, report);
+    await this.writeJson("index.json", Object.fromEntries(this.index));
+    await this.writeJson("trash.json", this.trash);
+    return report;
+  }
+
+  private async text(rel: string): Promise<string> {
+    try {
+      return new TextDecoder().decode(await this.fs.readFile(join(this.root, rel)));
+    } catch {
+      return "";
+    }
+  }
+
+  // ---------- scan ----------
+
+  private async scan(report: SyncReport, full = false): Promise<Map<string, DiskEntry>> {
+    const disk = new Map<string, DiskEntry>();
+    const walk = async (rel: string) => {
+      const entries = await this.fs.readdir(rel ? join(this.root, rel) : this.root);
+      for (const e of entries) {
+        const p = (rel ? `${rel}/${e.name}` : e.name).normalize("NFC");
+        const abs = join(this.root, rel, e.name);
+        const st = await this.fs.lstat(abs);
+        if (this.ignore.ignored(p, st.isDirectory())) continue;
+        try {
+          checkPath(p);
+        } catch {
+          report.skipped.push({ path: p, reason: "a path the format cannot carry" });
+          continue;
+        }
+        if (st.isSymbolicLink()) {
+          report.skipped.push({ path: p, reason: "a link (links are not synced)" });
+          continue;
+        }
+        if (st.isDirectory()) {
+          disk.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: this.index.get(p)?.vector ?? [] });
+          await walk(rel ? `${rel}/${e.name}` : e.name);
+        } else if (st.isFile()) {
+          const prev = this.index.get(p);
+          if (!full && prev && prev.type === "file" && prev.ctimeMs !== undefined && sameStat(st, prev)) {
+            disk.set(p, prev);
+            continue;
+          }
+          const h = await this.hash(abs);
+          if (!h) {
+            report.skipped.push({ path: p, reason: "changing while read (left for the next scan)" });
+            if (prev) disk.set(p, prev); // not a delete
+            continue;
+          }
+          disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: h.chunks, vector: prev?.vector ?? [] });
+        } else report.skipped.push({ path: p, reason: "not a file or a folder" });
+      }
+    };
+    await walk("");
+    return disk;
+  }
+
+  private isExec(st: Stats): boolean {
+    return (this.o.platform ?? process.platform) !== "win32" && (st.mode & 0o111) !== 0;
+  }
+
+  /** Content-defined chunks and the SHA-256 of a file; undefined when it changed while being read (three tries). */
+  private async hash(abs: string): Promise<{ size: number; sha256: string; chunks: [number, string][]; st: Stats } | undefined> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const fh = await this.fs.openRead(abs);
+      let st0: Stats;
+      const whole = createHash("sha256");
+      const chunks: [number, string][] = [];
+      let size = 0;
+      try {
+        st0 = await fh.stat();
+        let pending = Buffer.alloc(0);
+        const block = Buffer.alloc(1024 * 1024);
+        for (;;) {
+          const n = await fh.read(block, size);
+          if (n <= 0) break;
+          const got = block.subarray(0, n);
+          whole.update(got);
+          size += n;
+          pending = Buffer.concat([pending, got]);
+          while (pending.length >= CHUNKING.max) {
+            const cut = cdcCut(pending, pending.length, CHUNKING);
+            chunks.push([cut, hex(sha(pending.subarray(0, cut)))]);
+            pending = pending.subarray(cut);
+          }
+        }
+        while (pending.length) {
+          const cut = cdcCut(pending, pending.length, CHUNKING);
+          chunks.push([cut, hex(sha(pending.subarray(0, cut)))]);
+          pending = pending.subarray(cut);
+        }
+      } finally {
+        await fh.close();
+      }
+      const st1 = await this.fs.lstat(abs);
+      if (size === st0.size && sameStat(st1, st0)) return { size, sha256: whole.digest("hex"), chunks, st: st1 };
+    }
+    return undefined;
+  }
+
+  // ---------- local changes into records ----------
+
+  private async record(disk: Map<string, DiskEntry>, report: SyncReport) {
+    const paths = [...new Set([...disk.keys(), ...this.index.keys()])];
+    const changed = paths.filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
+    // stat-only changes (a touch, a move of the same bytes in place): keep the fresh stat
+    for (const p of paths) {
+      const d = disk.get(p);
+      const i = this.index.get(p);
+      if (d && i && keyOf(d) === keyOf(i)) this.index.set(p, { ...d, vector: i.vector });
+    }
+    if (!changed.length) return;
+    // a mass change pauses before it spreads (a disk not mounted right, ransomware)
+    const synced = [...this.index.values()].filter((e) => e.type === "file").length;
+    const deleted = changed.filter((p) => this.index.get(p)?.type === "file" && !disk.has(p)).length;
+    const modified = changed.filter((p) => this.index.get(p)?.type === "file" && disk.get(p)?.type === "file").length;
+    const { ratio, min } = this.o.mass ?? { ratio: 0.5, min: 100 };
+    if (!this.o.confirmMass && ((deleted > min && deleted > ratio * synced) || (modified > min && modified > ratio * synced))) {
+      throw new SyncError("mass_change", `${deleted} files deleted and ${modified} changed of ${synced}: paused until confirmed`);
+    }
+    if (!this.replica.canWrite()) {
+      for (const p of changed) report.skipped.push({ path: p, reason: "a local change this replica may not write (kept here only)" });
+      return;
+    }
+    const view = this.replica.view();
+    const writes = changed.filter((p) => disk.has(p)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
+    const deletes = changed.filter((p) => !disk.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
+    for (const p of writes) {
+      const d = disk.get(p)!;
+      const i = this.index.get(p);
+      const v = view.get(p);
+      if (!i && v && keyOf(v) === keyOf(d)) {
+        // the same content already arrived from elsewhere: nothing to record
+        this.index.set(p, { ...d, vector: toHexRefs(v.vector) });
+        continue;
+      }
+      const content = d.type === "dir" ? { type: "dir" as const, mtime: Math.floor(d.mtimeMs) } : { type: "file" as const, size: d.size, mtime: Math.floor(d.mtimeMs), sha256: fromHex(d.sha256!), chunks: d.chunks.map(([len, s]) => ({ len, sha: fromHex(s) })), ...(d.exec ? { exec: true } : {}) };
+      const rec = this.replica.write(p, content, { basis: this.basisFor(p, i) });
+      this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
+      report.recorded.push(p);
+    }
+    for (const p of deletes) {
+      const i = this.index.get(p)!;
+      if (view.has(p)) {
+        this.replica.remove(p, { basis: this.basisFor(p, i), type: i.type });
+        report.recorded.push(p);
+      }
+      this.index.delete(p);
+    }
+  }
+
+  /** What a local change builds on: every version of the path whose content is what the disk held. The person saw that
+   * content, so they saw each of those versions, whichever way it reached the disk. (Only the vector stored when the
+   * file was written once left a resolve of the same content concurrent with a delete: the file came back without bytes.) */
+  private basisFor(p: string, i: DiskEntry | undefined): Ref[] {
+    if (!i) return [];
+    // a conflict on the path is recorded first (write and remove would do it anyway, after the basis was taken)
+    this.replica.resolveConflicts(new Set([p]));
+    const want = keyOf(i);
+    const same = [...this.replica.state().accepted].filter((h) => h.rec.path === p && h.rec.kind !== "delete" && keyOf({ type: h.rec.type!, size: h.rec.size ?? 0, exec: !!h.rec.exec, ...(h.rec.sha256 ? { sha256: h.rec.sha256 } : {}) }) === want);
+    return merge(fromHexRefs(i.vector), ...same.map((h) => h.rec.vector ?? []));
+  }
+
+  // ---------- the folder's state onto disk ----------
+
+  private async apply(disk: Map<string, DiskEntry>, report: SyncReport) {
+    const view = this.replica.view();
+    const platform = this.o.platform ?? process.platform;
+    const taken = new Map<string, string>();
+    for (const p of [...view.keys()].sort()) {
+      const k = caseKey(p);
+      if (this.caseInsensitive && taken.has(k) && taken.get(k) !== p) continue;
+      taken.set(k, p);
+    }
+    const paths = [...new Set([...view.keys(), ...this.index.keys()])];
+    const ups = paths.filter((p) => view.has(p)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
+    const downs = paths.filter((p) => !view.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
+    for (const p of [...ups, ...downs]) {
+      const v = view.get(p);
+      const i = this.index.get(p);
+      const d = disk.get(p);
+      if (keyOf(d) !== keyOf(i)) continue; // a local change not recorded (no right to write, or unstable): untouched
+      if (keyOf(v) === keyOf(i)) {
+        if (v && i) i.vector = toHexRefs(v.vector);
+        continue;
+      }
+      const why = v ? cannotCreate(p, platform) : undefined;
+      if (why) {
+        report.skipped.push({ path: p, reason: `cannot be created here: ${why}` });
+        continue;
+      }
+      if (v && this.caseInsensitive && taken.get(caseKey(p)) !== p) {
+        report.skipped.push({ path: p, reason: `another name differs only in case (${taken.get(caseKey(p))}) on this case-insensitive disk` });
+        continue;
+      }
+      if (v && parents(p).some((q) => view.get(q)?.type === "file" || disk.get(q)?.type === "file")) {
+        report.skipped.push({ path: p, reason: "a file stands where its folder should be" });
+        continue;
+      }
+      try {
+        if (!v) await this.removeLocal(p, i!, d, report);
+        else if (v.type === "dir") {
+          await this.fs.mkdir(join(this.root, p));
+          const st = await this.fs.lstat(join(this.root, p));
+          this.index.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) });
+          report.applied.push(p);
+        } else await this.materialize(p, v, d, report);
+      } catch (e) {
+        report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+      }
+    }
+  }
+
+  private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {
+    const abs = join(this.root, p);
+    if (!d) {
+      this.index.delete(p);
+      return;
+    }
+    if (i.type === "dir") {
+      try {
+        await this.fs.rmdir(abs);
+        this.index.delete(p);
+        report.applied.push(p);
+      } catch {
+        report.skipped.push({ path: p, reason: "a folder with files this replica keeps (ignored or local): left" });
+      }
+      return;
+    }
+    const st = await this.fs.lstat(abs);
+    if (!sameStat(st, d)) {
+      report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+      return;
+    }
+    const trash = await this.trashPath(p);
+    const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
+    await this.journal({ id, op: "trash", target: p, trash });
+    await this.fs.rename(abs, join(this.root, trash));
+    this.trash.push({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
+    await this.journalDone(id);
+    this.index.delete(p);
+    report.trashed.push(p);
+  }
+
+  private async trashPath(p: string): Promise<string> {
+    const d = new Date();
+    const day = d.toISOString().slice(0, 10);
+    let rel = `${TRASH_DIR}/${day}/${p}`;
+    for (let n = 1; ; n++) {
+      try {
+        await this.fs.lstat(join(this.root, rel));
+        rel = `${TRASH_DIR}/${day}/${p}~${d.toISOString().slice(11, 19).replace(/:/g, "")}${n > 1 ? `-${n}` : ""}`;
+      } catch {
+        break;
+      }
+    }
+    await this.fs.mkdir(dirname(join(this.root, rel)));
+    return rel;
+  }
+
+  /** Writes a file of the folder's state: built from chunks next to the target, checked, then put in place by rename,
+   * the old file going to the trash first (PLAN.md 8.3). */
+  private async materialize(p: string, v: Entry, d: DiskEntry | undefined, report: SyncReport) {
+    const abs = join(this.root, p);
+    const dir = dirname(abs);
+    await this.fs.mkdir(dir);
+    const part = join(dir, `.${hex(sha(new TextEncoder().encode(p))).slice(0, 16)}${PART_SUFFIX}`);
+    await this.fs.rm(part);
+    const want = hex(v.sha256!);
+    const whole = createHash("sha256");
+    const self = this;
+    async function* pieces() {
+      for (const c of v.chunks) {
+        const b = await self.chunk(c.sha, c.len);
+        if (!b) throw Object.assign(new Error(`chunk ${hex(c.sha).slice(0, 12)} not found here or at any peer`), { code: "missing_chunk" });
+        whole.update(b);
+        yield b;
+      }
+    }
+    try {
+      await this.fs.writeNew(part, pieces());
+    } catch (e) {
+      await this.fs.rm(part);
+      throw e;
+    }
+    if (whole.digest("hex") !== want) {
+      await this.fs.rm(part);
+      throw Object.assign(new Error("the assembled file does not match its SHA-256"), { code: "checksum" });
+    }
+    const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
+    let trash: string | undefined;
+    if (d) {
+      const st = await this.fs.lstat(abs);
+      if (!sameStat(st, d)) {
+        await this.fs.rm(part);
+        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+        return;
+      }
+      trash = await this.trashPath(p);
+    }
+    await this.journal({ id, op: "replace", target: p, part: relOf(this.root, part), ...(trash ? { trash } : {}), sha256: want });
+    if (trash && d) {
+      await this.fs.rename(abs, join(this.root, trash));
+      const moved = await this.fs.lstat(join(this.root, trash));
+      // a rename changes ctime (NTFS does): after the move, compare what a rename keeps
+      if (!sameStat(moved, { size: d.size, mtimeMs: d.mtimeMs, ino: d.ino })) {
+        // edited between the check and the move: put it back and leave it to the next scan
+        await this.fs.rename(join(this.root, trash), abs);
+        await this.fs.rm(part);
+        await this.journalDone(id);
+        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+        return;
+      }
+      this.trash.push({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
+    }
+    try {
+      await this.fs.rename(part, abs);
+    } catch (e) {
+      if (trash) {
+        try {
+          await this.fs.rename(join(this.root, trash), abs); // the old file back in place
+          this.trash.pop();
+          await this.journalDone(id);
+        } catch {
+          // both failed: the journal stays open and the next open finishes or rolls it back
+        }
+      }
+      await this.fs.rm(part);
+      throw e;
+    }
+    await this.fs.syncDir(dir);
+    await this.journalDone(id);
+    const st = await this.fs.lstat(abs);
+    this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: v.chunks.map((c) => [c.len, hex(c.sha)]), vector: toHexRefs(v.vector) });
+    report.applied.push(p);
+  }
+
+  // ---------- chunks ----------
+
+  /** A chunk by its SHA-256: from a file of the folder, from the trash, or from `fetch`; always checked. Serving a peer,
+   * pass `local`: asking the network again from there could go round between peers forever. */
+  async chunk(want: Uint8Array, len: number, o: { local?: boolean } = {}): Promise<Uint8Array | undefined> {
+    const w = hex(want);
+    const places: { file: string; at: number }[] = [];
+    for (const [p, e] of this.index) {
+      let at = 0;
+      for (const [l, s] of e.chunks) {
+        if (s === w) places.push({ file: join(this.root, p), at });
+        at += l;
+      }
+    }
+    for (const t of this.trash) {
+      let at = 0;
+      for (const [l, s] of t.chunks) {
+        if (s === w) places.push({ file: join(this.root, t.trash), at });
+        at += l;
+      }
+    }
+    for (const pl of places) {
+      try {
+        const fh = await this.fs.openRead(pl.file);
+        try {
+          const buf = Buffer.alloc(len);
+          const n = await fh.read(buf, pl.at);
+          if (n === len && hex(sha(buf)) === w) return buf;
+        } finally {
+          await fh.close();
+        }
+      } catch {
+        // gone or changed: try the next place
+      }
+    }
+    if (o.local) return undefined;
+    const got = await this.o.fetch?.(want);
+    return got && got.length === len && hex(sha(got)) === w ? got : undefined;
+  }
+
+  /** A chunk this replica holds, by SHA-256 alone - in a file or in the trash; what a peer asking for it gets. */
+  async localChunk(want: Uint8Array): Promise<Uint8Array | undefined> {
+    const w = hex(want);
+    for (const e of [...this.index.values(), ...this.trash]) for (const [len, s] of e.chunks) if (s === w) {
+      const b = await this.chunk(want, len, { local: true });
+      if (b) return b;
+    }
+    return undefined;
+  }
+
+  // ---------- the journal (PLAN.md 8.3) ----------
+
+  private async journal(e: JournalBegin) {
+    await this.fs.appendDurable(STATE(this.root, "journal"), new TextEncoder().encode(`${JSON.stringify({ ...e, state: "begin" })}\n`));
+  }
+  private async journalDone(id: string) {
+    await this.fs.appendDurable(STATE(this.root, "journal"), new TextEncoder().encode(`${JSON.stringify({ id, state: "done" })}\n`));
+  }
+
+  /** Finishes or rolls back what a crash left half done: never a missing file. */
+  private async recover() {
+    let text = "";
+    try {
+      text = new TextDecoder().decode(await this.fs.readFile(STATE(this.root, "journal")));
+    } catch {
+      return;
+    }
+    const open = new Map<string, JournalBegin>();
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let e: JournalBegin & { state: string };
+      try {
+        e = JSON.parse(line);
+      } catch {
+        continue; // a torn last line
+      }
+      if (e.state === "begin") open.set(e.id, e);
+      else open.delete(e.id);
+    }
+    const exists = async (rel: string) => this.fs.lstat(join(this.root, rel)).then(() => true, () => false);
+    for (const e of open.values()) {
+      const target = join(this.root, e.target);
+      if (await exists(e.target)) {
+        if (e.part) await this.fs.rm(join(this.root, e.part));
+        continue;
+      }
+      // the target is missing: the new file if it is whole, else the old one back from the trash
+      let placed = false;
+      if (e.part && (await exists(e.part)) && e.sha256) {
+        const h = await this.hash(join(this.root, e.part));
+        if (h && h.sha256 === e.sha256) {
+          await this.fs.rename(join(this.root, e.part), target);
+          placed = true;
+        }
+      }
+      if (!placed && e.trash && (await exists(e.trash)) && e.op === "replace") {
+        await this.fs.rename(join(this.root, e.trash), target);
+      }
+      if (e.part) await this.fs.rm(join(this.root, e.part));
+    }
+    await this.fs.writeDurable(STATE(this.root, "journal"), new Uint8Array());
+  }
+
+  // ---------- trash retention (PLAN.md 12) ----------
+
+  /** Removes trash older than `maxAgeMs` (default 30 days). Returns what went. */
+  async pruneTrash(o: { maxAgeMs?: number; now?: number } = {}): Promise<string[]> {
+    const now = o.now ?? Date.now();
+    const maxAge = o.maxAgeMs ?? 30 * 86_400_000;
+    const gone: string[] = [];
+    const keep: TrashItem[] = [];
+    for (const t of this.trash) {
+      if (now - t.time > maxAge) {
+        await this.fs.rm(join(this.root, t.trash));
+        gone.push(t.trash);
+      } else keep.push(t);
+    }
+    this.trash = keep;
+    await this.writeJson("trash.json", this.trash);
+    return gone;
+  }
+
+  /** What the trash holds (newest last). */
+  trashed(): readonly TrashItem[] {
+    return this.trash;
+  }
+}
+
+const relOf = (root: string, abs: string) => abs.slice(root.length + 1).split("\\").join("/");
+
+/** One process per folder: a lock file with the holder's pid; a stale one (its process is gone) is taken over. */
+async function lock(fs: DiskFs, root: string) {
+  const file = STATE(root, "lock");
+  for (let i = 0; i < 2; i++) {
+    if (await fs.createExclusive(file, new TextEncoder().encode(String(process.pid)))) return;
+    let pid = 0;
+    try {
+      pid = Number(new TextDecoder().decode(await fs.readFile(file)));
+    } catch {
+      continue;
+    }
+    let alive = false;
+    try {
+      process.kill(pid, 0);
+      alive = true;
+    } catch (e) {
+      alive = (e as NodeJS.ErrnoException).code === "EPERM";
+    }
+    if (alive) throw new SyncError("locked", `another process (${pid}) runs this folder`);
+    await fs.rm(file);
+  }
+  throw new SyncError("locked", "could not take the folder's lock");
+}
