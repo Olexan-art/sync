@@ -4,7 +4,7 @@
 
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](https://github.com/Olexan-art/sync/blob/main/LICENSE)
 [![node](https://img.shields.io/badge/node-%E2%89%A522.15-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
-[![deps](https://img.shields.io/badge/dependencies-0-brightgreen)](https://github.com/Olexan-art/sync/blob/main/package.json)
+[![npm](https://img.shields.io/npm/v/@hromada/sync)](https://www.npmjs.com/package/@hromada/sync)
 [![status](https://img.shields.io/badge/status-0.4%20over%20the%20mesh-orange)](PLAN.md)
 
 English · [Українська](README.uk.md) · [Docs and examples](https://hromada.pages.dev/sync/)
@@ -13,7 +13,7 @@ English · [Українська](README.uk.md) · [Docs and examples](https://h
 > contains, who may change it and how conflicts end; `SyncFolder` keeps a real folder in step with it - scan, atomic
 > replace with a journal, trash, ignore rules, safety stops; `linkFolder` carries it between the members of a
 > [hromada](https://github.com/Olexan-art/hromada) mesh. Folder modes, invitations and the CLI come next
-> ([PLAN.md](PLAN.md)). Not on npm yet.
+> ([PLAN.md](PLAN.md)). On npm: `npm install @hromada/sync` (before 1.0 the API may change).
 
 <img alt="Two laptops edit the same file offline; when they meet both keep the same winner and the other version as a copy" src="https://raw.githubusercontent.com/Olexan-art/sync/main/docs/demo.gif">
 

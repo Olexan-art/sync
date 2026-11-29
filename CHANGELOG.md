@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.4.1 - 2026-11-29
+
+- Published on npm as `@hromada/sync` (`npm install @hromada/sync`). The code is that of 0.4.0. Still a pre-1.0
+  library: no CLI or watcher yet, and the API may change before 1.0.
+
 ## 0.4.0 - 2026-11-29
 
 Replicas meet over a [hromada](https://github.com/Olexan-art/hromada) mesh.
