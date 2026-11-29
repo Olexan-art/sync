@@ -208,6 +208,8 @@ Two more rules decide the heads, both found by the fuzz on real folders:
 - **A resolve that only re-asserts a replaced winner takes no part.** When another head, with other content, saw the
   resolve's winner origin, the resolve is dropped from the heads: its losers already have their copies, and its
   content was replaced knowingly.
+- Both rules read vectors, so neither applies where a forked actor is involved (the resolve, its parents, the
+  winner's origin or an entry of their vectors): a fork's entries cannot tell its branches apart.
 - If these rules would leave a path with no head, the heads by vectors alone are used.
 
 ### 5.4 Conflicts
