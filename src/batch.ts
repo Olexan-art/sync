@@ -8,6 +8,8 @@ import { decodeRecord, encodeRecord, type SyncRecord } from "./record.js";
 
 export const ENC = 1;
 export const MAX_BATCH = 256;
+/** The largest batch taken, all records together (one record may be up to 16 MiB, but not 256 of them). */
+export const MAX_BATCH_BYTES = 64 * 1024 * 1024;
 const DOMAIN = new TextEncoder().encode("hromada-sync/1 batch\0");
 const PKCS8_ED25519 = Buffer.from("302e020100300506032b657004220420", "hex");
 const SPKI_ED25519 = Buffer.from("302a300506032b6570032100", "hex");
@@ -163,6 +165,9 @@ export function verifyBatch(b: { headerBytes: Uint8Array; sig: Uint8Array; recor
   if (!equalBytes(h.meshId, o.meshId) || !equalBytes(h.folderId, o.folderId)) bad("wrong_folder", "a batch of another mesh or folder");
   if (!sigOk(h, b.headerBytes, b.sig)) bad("bad_signature");
   if (b.records.length !== h.leafCount) bad("bad_batch", "record count differs from leafCount");
+  let total = 0;
+  for (const r of b.records) total += r.length;
+  if (total > MAX_BATCH_BYTES) bad("too_long", "a batch is at most 64 MiB");
   const records = b.records.map((bytes, i) => {
     const r = decodeRecord(bytes);
     if (!equalBytes(r.replicaId, h.replicaId) || !equalBytes(r.epoch, h.epoch)) bad("bad_batch", "a record of another actor");

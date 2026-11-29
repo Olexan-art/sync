@@ -6,7 +6,8 @@ import { replicaKey } from "../src/batch.js";
 import { RIGHTS, decodeRecord, type Ref } from "../src/record.js";
 import { Replica, SyncError, type ReplicaEvent } from "../src/replica.js";
 import { COPY_NAME_BYTES, copyPath, viewDigest } from "../src/state.js";
-import { signBatch } from "../src/batch.js";
+import { signBatch, MAX_BATCH_BYTES } from "../src/batch.js";
+import { MAX_AHEAD } from "../src/replica.js";
 import { checkInvariants } from "../src/invariants.js";
 import { compare, merge } from "../src/vector.js";
 
@@ -67,7 +68,7 @@ test("two replicas, two edits at once: the same winner and one copy on both, set
   assert.deepEqual(v.get("doc.txt")!.sha256, sha("beta"), "the newer mtime wins");
   const copies = [...v.keys()].filter((p) => p.includes(".sync-conflict-"));
   assert.equal(copies.length, 1);
-  assert.match(copies[0]!, /^doc\.sync-conflict-19700101-000002-[0-9a-f]{6}\.txt$/);
+  assert.match(copies[0]!, /^doc\.sync-conflict-19700101-000002-[0-9a-f]{16}\.txt$/);
   assert.deepEqual(v.get(copies[0]!)!.sha256, sha("alpha"));
   assert.ok(v.get(copies[0]!)!.virtual);
   // both resolve independently: equal resolutions settle as one
@@ -511,4 +512,87 @@ test("copy names fit a file system: 255 bytes a name, 4096 a path, valid at the 
   const deep = Array.from({ length: 40 }, () => "d".repeat(100)).join("/") + "/f.txt";
   assert.ok(Buffer.byteLength(copyPath(fid, deep, origin, 1)) <= 4096);
   assert.doesNotMatch(copyPath(fid, "a.txt", origin, 8_640_000_000_000_000), /NaN/);
+});
+
+// ---------- 0.2.1 hardening ----------
+
+test("a file already standing where a conflict copy goes does not swallow the losing version", () => {
+  const [a, b] = folder(2);
+  a!.write("p.txt", file("base", 1));
+  meshAll([a!, b!]);
+  a!.write("p.txt", file("from a", 5));
+  b!.write("p.txt", file("from b", 9));
+  meshAll([a!, b!]);
+  const copy = [...a!.view().keys()].find((k) => k.includes("sync-conflict"))!;
+  // someone puts another file exactly there before the conflict is resolved
+  a!.write(copy, file("an unrelated file with that name", 3));
+  meshAll([a!, b!]);
+  a!.resolveConflicts();
+  meshAll([a!, b!]);
+  b!.resolveConflicts();
+  meshAll([a!, b!]);
+  const shas = [...a!.view().values()].map((x) => hex(x.sha256 ?? new Uint8Array()));
+  for (const t of ["from a", "from b", "an unrelated file with that name"]) assert.ok(shas.includes(hex(sha(t))), t);
+  assert.equal(digest(a!), digest(b!));
+});
+
+// adversarial: what a revoked device can and cannot do (SPEC 5.2, the guarantee's edge)
+const rawCutoff = (who: Replica, target: Replica, limit: number) => {
+  const { key, epoch, counter } = who.identity;
+  return signBatch(key, { meshId, folderId }, [{ kind: "cutoff", replicaId: key.replicaId, epoch, counter, subject: target.replicaId, subjectEpoch: target.actor.epoch, limit }]);
+};
+
+test("adversarial: a revoked device cannot widen its own window, under its own key or a new epoch", () => {
+  const [g, a, b] = folder(3);
+  a!.write("before.txt", file("before", 1));
+  meshAll([g!, a!, b!]);
+  g!.revoke(a!.principal);
+  meshAll([g!, a!, b!]);
+  // a signs a cutoff for itself with a huge limit, then writes in the same epoch and in a new one
+  const self = rawCutoff(a!, a!, 1_000_000);
+  for (const r of [g!, b!]) r.receive(self);
+  const later = signBatch(a!.identity.key, { meshId, folderId }, [{ kind: "put", replicaId: a!.replicaId, epoch: a!.actor.epoch, counter: a!.identity.counter + 1, path: "after.txt", type: "file", size: 1, mtime: 2, sha256: sha("x"), chunks: [{ len: 1, sha: sha("x") }], vector: [{ replicaId: a!.replicaId, epoch: a!.actor.epoch, counter: a!.identity.counter + 1 }] }]);
+  for (const r of [g!, b!]) r.receive(later);
+  const fresh = new Replica({ meshId, folderId, owner: hex(g!.replicaId), key: a!.identity.key });
+  fresh.receiveRecords(g!.records());
+  assert.throws(() => fresh.write("new-epoch.txt", file("n", 3)), (x) => x instanceof SyncError && x.code === "not_allowed");
+  for (const r of [g!, b!]) {
+    assert.ok(r.view().has("before.txt"));
+    assert.ok(!r.view().has("after.txt"), "past the window: refused");
+  }
+});
+
+test("adversarial: a cutoff signed by someone who is not a writer counts for nothing", () => {
+  const [g, a] = folder(2);
+  a!.write("x.txt", file("x", 1));
+  meshAll([g!, a!]);
+  g!.revoke(a!.principal);
+  meshAll([g!, a!]);
+  const outsider = new Replica({ meshId, folderId, owner: hex(g!.replicaId), key: replicaKey(seed(77)) });
+  outsider.receiveRecords(g!.records());
+  g!.receive(rawCutoff(outsider, a!, 1_000_000));
+  for (const v of g!.state().policy.cutoffs.values()) assert.ok(v < 1_000_000);
+});
+
+test("adversarial (the documented edge): a writer still trusted can vouch for a revoked device's records", () => {
+  const [g, a, w] = folder(3);
+  meshAll([g!, a!, w!]);
+  g!.revoke(a!.principal);
+  meshAll([g!, a!, w!]);
+  // w - still a writer - publishes a huge cutoff for a: its later records count. This is the guarantee's edge: a
+  // trusted writer could as well write the same content itself, so revocation cannot protect against it.
+  g!.receive(rawCutoff(w!, a!, 1_000_000));
+  assert.ok([...g!.state().policy.cutoffs.values()].some((v) => v === 1_000_000));
+});
+
+test("resources: a batch over 64 MiB is refused before decoding; records far past a gap are not kept", () => {
+  const [g, a] = folder(2);
+  const big = signBatch(g!.identity.key, { meshId, folderId }, [{ kind: "close", replicaId: g!.replicaId, epoch: g!.actor.epoch, counter: g!.identity.counter, subjectEpoch: new Uint8Array(16) }]);
+  const fake = { ...big, records: [new Uint8Array(MAX_BATCH_BYTES + 1)] };
+  assert.throws(() => a!.receive(fake), (x) => (x as { code?: string }).code === "too_long" || (x as { code?: string }).code === "bad_batch");
+  // a record MAX_AHEAD+1 past the held prefix of its actor
+  const k = replicaKey(seed(55));
+  const ep = new Uint8Array(16).fill(55);
+  const far = signBatch(k, { meshId, folderId }, [{ kind: "close", replicaId: k.replicaId, epoch: ep, counter: MAX_AHEAD + 2, subjectEpoch: new Uint8Array(16) }]);
+  assert.equal(a!.receive(far), 0);
 });

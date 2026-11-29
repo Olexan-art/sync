@@ -9,7 +9,7 @@ import { join } from "node:path";
 const root = join(import.meta.dirname, ".."), built = existsSync(join(root, "dist", "index.js"));
 const run = (file: string) => new Promise<string>((ok, fail) => execFile(process.execPath, [join(root, "examples", file)], { cwd: root, timeout: 60_000 }, (e, out, err) => (e ? fail(new Error(`${file}: ${e.message}\n${err}`)) : ok(out))));
 const expect: Record<string, RegExp[]> = {
-  "01-conflict-two-laptops.mjs": [/home: notes\.md, notes\.sync-conflict-\d{8}-\d{6}-[0-9a-f]{6}\.md/, /same state on both: true/, /conflicts left: 0/],
+  "01-conflict-two-laptops.mjs": [/home: notes\.md, notes\.sync-conflict-\d{8}-\d{6}-[0-9a-f]{16}\.md/, /same state on both: true/, /conflicts left: 0/],
   "02-order-does-not-matter.mjs": [/6 arrival orders, 1 resulting folder state/, /copies: 2/],
   "03-revoke-a-laptop.mjs": [/laptop may write now: false/, /write refused: not_allowed/, /nas: report\.txt\n/],
   "04-restore-from-backup.mjs": [/versions kept: 2/, /pc and laptop agree: true/],

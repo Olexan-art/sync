@@ -80,7 +80,8 @@ content so that it stands alone. `winner` and every copy's `of` name
 **origin versions** - `put` records holding the content - not intermediate resolves; copy paths are unique (a copy
 of the winner appears only for a fork version, 5.3). `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<vref> parents)`.
 
-**Limits.** An encoded record is at most 16 MiB; lists hold at most `chunks` 1 048 576, `vector` 65 536, `parents`
+**Limits.** A batch is at most 64 MiB of records in all, checked before any record is decoded. A replica keeps at most
+4096 records of an actor past what it holds of that actor without a gap; further ones are asked for again later. An encoded record is at most 16 MiB; lists hold at most `chunks` 1 048 576, `vector` 65 536, `parents`
 4096, `copies` 4096 items. A reader checks the size before parsing anything.
 
 **prune** records that the bytes of the listed versions (`parents`) were removed from the trash by the retention
@@ -171,6 +172,11 @@ Inputs: the folder's genesis owner (a principal, given with the folder) and a `p
 - A record is **accepted** when: `close` - always; `acl` - its author is or was an owner (within its window once
   demoted or revoked) and, unless it is the genesis owner, the record is about a non-owner and carries no owner bit;
   anything else - its author's principal is a writer and, if revoked, the record is within its window.
+- **The guarantee's edge.** A revoked device cannot widen its own window (its own cutoffs never count, and every epoch
+  of it is revoked), and a cutoff signed by a non-writer counts for nothing. A writer that is still trusted **can** vouch
+  for a revoked device's records with a high cutoff: it could as well write the same content itself, so no revocation
+  rule can stop it; revoke that writer too. A replica that has not yet received a revocation accepts the revoked
+  device's records until it does, then drops them: the state follows the set of records, not their arrival.
 - **Fixed point.** The accepted `acl` records and every window limit only grow from one round to the next, so the
   iteration always ends; implementations iterate until nothing changes.
 - **`until` is never read here**: the state is a pure function of the records and never looks at a clock. `until`
@@ -197,14 +203,15 @@ sha256), is a settled path. Otherwise the path is **in conflict**.
 Every head has an **origin**: itself for a `put` or `delete`, its `winner` for a `resolve`. Heads are ordered by:
 rank (directory 3, file 2, deleted 1), then `mtime`, then the origin's `replicaId`, `epoch` (bytewise), `counter` and
 hash, then the SHA-256 of the head record's encoding; the largest wins. So an edit beats a delete, a directory beats a file, and
-the outcome depends only on the set of heads.
+the outcome depends only on the set of heads. `mtime` comes from the author's clock: a machine with a wrong clock can
+make its version the winner, but never makes the other version disappear - it becomes the copy.
 
 Every losing head whose content is a file **and differs from the winner's** becomes a **conflict copy** of its origin,
 and so does every fork version with file content, the winner included (one copy per origin):
 
 - `copyId = SHA-256("hromada-sync/1 copy" 0x00 || folderId || string path || vref origin)`;
-- the copy's path is the original's directory plus `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<first 6 hex of
-  copyId><ext>`, where the time is the origin's `mtime` in UTC and `<ext>` is the last `.`-suffix of the name (none for
+- the copy's path is the original's directory plus `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<first 16 hex of
+  copyId><ext>` (64 bits: a collision between two copies of one path is not a practical concern), where the time is the origin's `mtime` in UTC and `<ext>` is the last `.`-suffix of the name (none for
   names without one or starting with their only dot);
 - the name is at most **255 UTF-8 bytes** (what file systems take): an `<ext>` over 32 bytes is dropped, then the stem
   is shortened a code point at a time from its end and normalised to NFC again; if directory plus name would pass 4096
@@ -212,7 +219,9 @@ and so does every fork version with file content, the winner included (one copy 
 - until some replica records it, the copy is a **virtual** head of that path with an empty vector, so any real record
   there (the resolver's `put` of the copy, a later edit or delete) supersedes it.
 
-A writer that sees a conflict publishes a `put` for each copy and **then** a `resolve` (parents: the heads; winner: the
+A writer that sees a conflict publishes a `put` for each copy and **then** a `resolve`. A copy never replaces what
+already stands at its name: if that name holds other content (another file, an edited copy), the writer uses the next
+free name, `<id>-2`, `<id>-3`... (a rare extra copy, never a loss) (parents: the heads; winner: the
 winning origin; the winner's content; `vector`: the merge of the heads plus its own entry). The order matters: a cutoff or a close keeps a
 prefix of an author's records, so a resolve that counts always comes with the copies it relies on. Equal resolutions from different writers carry the same content, so
 they settle as one (5.3).

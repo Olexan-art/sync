@@ -9,7 +9,7 @@ import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type Recor
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
 import { compare } from "./vector.js";
 import { RIGHTS } from "./record.js";
-import { computeState, contentKey, principalOf, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
+import { computeState, contentKey, copyPath, principalOf, type Head, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
 import { actorKey, bump, merge, refKey } from "./vector.js";
 
 /** A refused operation; `code` says why. */
@@ -51,6 +51,9 @@ export interface Snapshot {
 }
 
 export type NewContent = { type: "file"; size: number; mtime: number; sha256: Uint8Array; chunks?: { len: number; sha: Uint8Array }[]; exec?: boolean } | { type: "dir"; mtime: number };
+
+/** How far past its contiguous prefix an actor's records are kept while they wait (SPEC 5.0). */
+export const MAX_AHEAD = 4096;
 
 const sha = (b: Uint8Array) => new Uint8Array(createHash("sha256").update(b).digest());
 
@@ -257,17 +260,17 @@ export class Replica {
       const w = c.winner.content!;
       const parents = sortVRefs(c.heads.filter((h) => h.held).map((h) => ({ replicaId: h.held!.rec.replicaId, epoch: h.held!.rec.epoch, counter: h.held!.rec.counter, hash: h.held!.hash })));
       if (parents.length < 2) continue;
-      const copies = c.copies.map((x) => ({ path: x.path, of: x.head.origin })).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
+      const copies = () => c.copies.map((x) => ({ path: x.path, of: x.head.origin })).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
       // the copies first: a cutoff or a close keeps a prefix of an author's records, so a resolve that counts always
       // comes with the copies it relies on (the fuzz lost a version when a revocation fell between them)
       for (const x of c.copies) {
-        // our own copy, even when another writer recorded one: that writer may be revoked later and its copy cut off
-        // (the fuzz lost a version so). Only a copy someone already changed or deleted is left alone - that edit wins.
-        const real = (this.state().heads.get(x.path) ?? []).filter((h) => !h.virtual);
-        const untouched = real.every((h) => contentKey(h.content) === contentKey(x.head.content));
-        if (untouched) this.author({ kind: "put", path: x.path, ...contentFields(x.head.content!), vector: this.pathVector(x.path) }, true);
+        // always our own copy. Where the copy's name already holds something else (another file, an edited copy), the
+        // copy goes to the next free name (-2, -3...) instead: it never replaces what stands there. Skipping it, as
+        // 0.2.0 did, lost the version; a rare extra copy is the price.
+        x.path = this.freeCopyPath(x.path, c.path, x.head);
+        this.author({ kind: "put", path: x.path, ...contentFields(x.head.content!), vector: this.pathVector(x.path) }, true);
       }
-      this.author({ kind: "resolve", path: c.path, ...contentFields(w), vector: merge(...c.heads.map((h) => h.vector)), parents, winner: c.winner.origin, ...(copies.length ? { copies } : {}) }, true);
+      this.author({ kind: "resolve", path: c.path, ...contentFields(w), vector: merge(...c.heads.map((h) => h.vector)), parents, winner: c.winner.origin, ...(c.copies.length ? { copies: copies() } : {}) }, true);
     }
     return conflicts.length;
   }
@@ -295,6 +298,18 @@ export class Replica {
     } finally {
       this.linking = false;
     }
+  }
+
+  /** The copy's name, or the next one (-2, -3...) when that name holds other content (SPEC 5.4). */
+  private freeCopyPath(path: string, original: string, head: Head): string {
+    const want = contentKey(head.content);
+    const taken = (p: string) => (this.state().heads.get(p) ?? []).some((h) => !h.virtual && contentKey(h.content) !== want);
+    if (!taken(path)) return path;
+    for (let n = 2; n < 1000; n++) {
+      const p = copyPath(this.folder.folderId, original, head.origin, head.content!.mtime, n);
+      if (!taken(p)) return p;
+    }
+    return path;
   }
 
   /** Goes on in a new epoch (a live clone or a restore was noticed). The new epoch's first record links the old one as far
@@ -404,6 +419,12 @@ export class Replica {
     return this.known.has(hex(sha(bytes)));
   }
 
+  /** A record more than MAX_AHEAD counters past what is held of its actor without a gap is not kept: records that cannot
+   * count yet are bounded, so a peer cannot fill memory with them. */
+  private tooFarAhead(rec: SyncRecord): boolean {
+    return rec.counter > this.heldPrefix(rec) + MAX_AHEAD;
+  }
+
   /** Takes stubs of records a peer compacted away. Returns how many were new. */
   receiveStubs(list: readonly Stub[]): number {
     let fresh = 0;
@@ -434,6 +455,7 @@ export class Replica {
     let fresh = 0;
     v.records.forEach((rec, i) => {
       const bytes = b.records[i]!;
+      if (this.tooFarAhead(rec)) return;
       if (this.hold({ rec, bytes, hash: sha(bytes), proof: { headerBytes: b.headerBytes, sig: b.sig, leafIndex: i, path: inclusionPath(b.records, i) } })) fresh++;
     });
     if (fresh) this.followCutoffs();
@@ -446,6 +468,7 @@ export class Replica {
     for (const x of list) {
       if (this.holds(x.bytes)) continue; // already here: nothing to check
       const rec = verifyRecord(x.bytes, x.proof, this.scope());
+      if (this.tooFarAhead(rec)) continue; // waits at the sender; asked for again once the gap is filled
       if (this.hold({ rec, bytes: x.bytes, hash: sha(x.bytes), proof: x.proof })) fresh++;
     }
     if (fresh) this.followCutoffs();

@@ -307,6 +307,7 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 |---|---|---|
 | **0.1** | **Engine core and format**: canonical encoding, RFC 9162 Merkle, signed batches, actors and epochs, vectors, a new epoch per start, records (`put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`, `close`), conflict rules, clone and rollback detection, in-memory log and snapshot with proofs, an invariant checker. **The format freezes.** | invariants green in unit tests |
 | **0.2** | **Simulation**: 3-5 replicas, simulated network, offline/online, forwarding, every scenario of section 17, fuzz | fuzz green and stable |
+| **0.2.1** | **Hardening** (done): a copy never replaces what stands at its name, 16-hex copy ids, batch and pending limits, adversarial revocation tests, the revocation guarantee's edge written down | tests and fuzz green |
 | **0.3** | **Real disk**: scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
 | **0.4** | **hromada**: hello, index, blocks; two real machines; hromada 5.6 (member event, slot attestation, revoke); slot reachability | examples 01 and 05 |
 | **0.5** | modes and rights, ACL, `until` and cutoffs, invitations, forwarding through a third machine, many sources | examples 02, 03, 06 |

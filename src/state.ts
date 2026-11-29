@@ -230,9 +230,9 @@ export const exactKey = (r: Ref, hash: Uint8Array): string => `${refKey(r)}:${he
 export const COPY_NAME_BYTES = 255;
 
 /** SPEC 5.4: where the conflict copy of `origin` (a losing version of `path`) lives. */
-export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime: number): string {
+export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime: number, n = 1): string {
   const w = new Writer().raw(enc.encode("hromada-sync/1 copy")).raw(new Uint8Array([0])).raw(folderId).string(path);
-  const id = hex(new Uint8Array(createHash("sha256").update(writeVRef(w, origin).done()).digest())).slice(0, 6);
+  const id = hex(new Uint8Array(createHash("sha256").update(writeVRef(w, origin).done()).digest())).slice(0, 16);
   const slash = path.lastIndexOf("/");
   let dir = path.slice(0, slash + 1);
   const name = path.slice(slash + 1);
@@ -241,7 +241,7 @@ export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime
   const d = new Date(Math.min(Math.max(mtime, 0), 8_640_000_000_000_000));
   const p2 = (n: number) => String(n).padStart(2, "0");
   const t = `${String(d.getUTCFullYear()).padStart(4, "0")}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}-${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`;
-  const suffix = `.sync-conflict-${t}-${id}`;
+  const suffix = `.sync-conflict-${t}-${id}${n > 1 ? `-${n}` : ""}`;
   // a file system takes 255 bytes a name: shorten the extension (if it is long), then the stem, a code point at a time
   const bytes = (x: string) => Buffer.byteLength(x, "utf8");
   if (bytes(ext) > 32) ext = "";
