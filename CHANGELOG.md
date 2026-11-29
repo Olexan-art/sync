@@ -12,6 +12,9 @@ Fixes from a review of the transport, each with a test that fails without it, an
 - **A change did not travel on.** A replica that pulled something new kept it; now it applies it and pokes its other
   peers, so a change reaches members its author never meets. A poke, and the pull after a first hello, are acted on
   only for a replica that may read.
+- `SyncFolder`: a sync, a compaction, a receive and a persist now run one at a time (a precaution: the transport syncs
+  in the background while a program may call `sync()` itself, and a persist during a compaction would append to a log
+  being replaced).
 - Example 07: crawl the JSON-LD of a site from its sitemap (a local demo shop, or any live site), see which blocks
   repeat, pack the catalogue with recpack, keep it in step on a second machine over a hromada mesh; on day 2 only a
   small diff travels and the second machine reports a page that lost its price.

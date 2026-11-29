@@ -212,14 +212,30 @@ export class SyncFolder {
   }
 
   async close(): Promise<void> {
-    await this.persist();
-    await this.fs.rm(STATE(this.root, "lock"));
+    await this.exclusive(async () => {
+      await this.persistNow();
+      await this.fs.rm(STATE(this.root, "lock"));
+    });
+  }
+
+  /** One at a time: a sync, a compaction, a receive and a persist never run into each other (a transport syncs in the
+   * background while the program may call sync itself; two passes interleaved would scan, record and apply over each
+   * other, and a persist during a compaction would append to a log being replaced). */
+  private chain: Promise<unknown> = Promise.resolve();
+  private exclusive<T>(f: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(f, f);
+    this.chain = run.catch(() => {});
+    return run;
   }
 
   // ---------- records on disk ----------
 
   /** Signs what was written and appends every record and stub not yet on disk to the log. */
-  async persist(): Promise<void> {
+  persist(): Promise<void> {
+    return this.exclusive(() => this.persistNow());
+  }
+
+  private async persistNow(): Promise<void> {
     this.replica.flush();
     const items: LogItem[] = [];
     for (const r of this.replica.records()) {
@@ -241,8 +257,12 @@ export class SyncFolder {
 
   /** Rewrites the record log as a snapshot: the records that still count and stubs for the rest (PLAN.md 6). The new
    * log is written next to the old one and renamed over it, so a crash leaves one or the other. */
-  async compact(): Promise<{ before: number; after: number }> {
-    await this.persist();
+  compact(): Promise<{ before: number; after: number }> {
+    return this.exclusive(() => this.compactNow());
+  }
+
+  private async compactNow(): Promise<{ before: number; after: number }> {
+    await this.persistNow();
     const file = STATE(this.root, "records.log");
     const before = (await this.fs.readFile(file).catch(() => new Uint8Array())).length;
     const snap = this.replica.snapshot();
@@ -259,17 +279,23 @@ export class SyncFolder {
   }
 
   /** Takes records and stubs from a peer and keeps them. */
-  async receive(records: Parameters<Replica["receiveRecords"]>[0], stubs: Parameters<Replica["receiveStubs"]>[0] = []): Promise<number> {
-    const n = this.replica.receiveRecords(records) + this.replica.receiveStubs(stubs);
-    if (n) await this.persist();
-    return n;
+  receive(records: Parameters<Replica["receiveRecords"]>[0], stubs: Parameters<Replica["receiveStubs"]>[0] = []): Promise<number> {
+    return this.exclusive(async () => {
+      const n = this.replica.receiveRecords(records) + this.replica.receiveStubs(stubs);
+      if (n) await this.persistNow();
+      return n;
+    });
   }
 
   // ---------- one cycle ----------
 
   /** Scans, records local changes, applies the folder's state to disk. `full` hashes every file whatever its size and
    * times say (an integrity pass: run it now and then, PLAN.md 8). */
-  async sync(o: { full?: boolean } = {}): Promise<SyncReport> {
+  sync(o: { full?: boolean } = {}): Promise<SyncReport> {
+    return this.exclusive(() => this.syncNow(o));
+  }
+
+  private async syncNow(o: { full?: boolean }): Promise<SyncReport> {
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
     try {
       await this.fs.lstat(STATE(this.root, "folder.json"));
@@ -281,7 +307,7 @@ export class SyncFolder {
     await this.record(disk, report);
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere
     if (this.replica.canWrite()) this.replica.resolveConflicts();
-    await this.persist();
+    await this.persistNow();
     await this.apply(disk, report);
     await this.writeJson("index.json", Object.fromEntries(this.index));
     await this.writeJson("trash.json", this.trash);

@@ -472,3 +472,15 @@ test("security: a Windows 8.3 alias of .hromada (HROMAD~1) cannot be written thr
   await a.close();
   await b.close();
 });
+
+test("0.4.2: passes asked for at once run one after another - each change is recorded once", async () => {
+  const dir = await fsp.mkdtemp(join(tmpdir(), "hsync-excl-"));
+  const f = await SyncFolder.create(dir, { meshId: new TextEncoder().encode("m") });
+  for (let i = 0; i < 50; i++) await fsp.writeFile(join(dir, `f${i}.txt`), `change ${i} `.repeat(2000));
+  // a transport syncing in the background while the program calls sync itself
+  const reports = await Promise.all(Array.from({ length: 8 }, (_, i) => (i % 2 ? f.persist().then(() => f.sync()) : f.sync())));
+  const recorded = reports.flatMap((r) => r.recorded);
+  assert.equal(recorded.length, 50, `recorded ${recorded.length} times for 50 files`);
+  assert.equal(new Set(recorded).size, 50);
+  await f.close();
+});

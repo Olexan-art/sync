@@ -63,15 +63,17 @@ test("net: files reach the other replica over the mesh; edits on both keep both"
   await fsp.writeFile(join(db!, "notes.md"), "from the pc");
   await a!.sync();
   await b!.sync();
-  for (let i = 0; i < 3; i++) {
-    await w.links[0]!.syncNow();
-    await w.links[1]!.syncNow();
-  }
-  for (const d of [da!, db!]) {
+  // part of the work runs in the background (pulls after a poke, passing changes on): wait for both to have both
+  const both = async (d: string) => {
     const names = (await fsp.readdir(d)).filter((n) => n.startsWith("notes"));
     const texts = await Promise.all(names.map((n) => read(d, n)));
-    assert.ok(texts.includes("from the laptop") && texts.includes("from the pc"), `${d}: ${names.join(", ")}`);
-  }
+    return texts.includes("from the laptop") && texts.includes("from the pc");
+  };
+  await until("both versions on both machines", async () => {
+    await w.links[0]!.syncNow();
+    await w.links[1]!.syncNow();
+    return (await both(da!)) && (await both(db!));
+  });
 });
 
 test("net: a mesh member without a grant to the folder gets nothing, and what it writes counts nowhere", async (t) => {
