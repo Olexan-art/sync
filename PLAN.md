@@ -1,0 +1,315 @@
+# @hromada/sync - plan for v1
+
+Status: agreed after five review rounds (2026-11-29). The wire and log format of 0.1 is specified in [SPEC.md](SPEC.md).
+
+## 0. What it is
+
+`@hromada/sync` keeps folders the same on your machines over the hromada encrypted mesh: no server, no cloud, no
+account, no open port. Only changed parts of files travel; renames and moves cost no file data; parallel edits, deletes
+and failed writes never lose a version that sync has secured.
+
+It is **peer-to-peer folder sync as a library, not an application**: a few lines put a synced folder into your own Node
+service, and `explain()` tells why every decision was made. Block reuse, conflict copies and versioning exist elsewhere
+(Syncthing); what is ours is embedding, a programmatic API, MCP for AI agents and transparency.
+
+The family: **hromada** connects machines, **recpack** describes state compactly, **sync** agrees on changes.
+
+## 1. Guarantee and principles
+
+**The guarantee** (checked by the tests):
+
+> A version that sync has **secured** is not lost through synchronisation, a conflict or a crash. It disappears only
+> by an explicit retention policy (**pruned**), and that policy never removes the current version of a path.
+
+States of a version:
+
+| State | Meaning |
+|---|---|
+| `observed` | the scanner saw it |
+| `committed` | hashed, written to the log, fsynced |
+| `secured` | its bytes are durably in at least one more place: another replica that acknowledged materialising it (acks kept durably), or the trash |
+| `materialized` | on this machine's disk |
+| `pruned` | removed by the retention policy, with a record saying so |
+
+Out of the guarantee, stated in the docs: intermediate saves the watcher never saw (three writes in 100 ms), and a
+version the user deleted or overwrote locally before it was secured. Everything sync itself does (replace, delete for a
+remote change, conflict) goes through the trash first. Later, opt-in: `keepLocalHistory` (reflink copies via
+`copyFile(COPYFILE_FICLONE)` on btrfs/XFS/APFS); the option name is reserved in the API.
+
+Principles:
+
+1. **Fail safe.** When it is unclear what to do, the folder pauses with a reason. A resurrected file is acceptable; a
+   lost one is not.
+2. **Determinism.** The same set of versions gives the same state on every machine, whatever order they met in.
+3. **Simple outside.** Three modes, one line of configuration, good defaults.
+4. **Fast by construction.** Hash only what changed, send only missing chunks, reuse every local chunk, pull from many
+   peers at once.
+5. **Few dependencies.** `hromada` (peer) and `@hromada/recpack`; the rest is Node (`fs.watch`, `crypto`,
+   `worker_threads`).
+6. **The existing wire is sacred.** `pv-lan/1`, `pvm-*`, relay and recpack codecs do not change. New things are only
+   added (`pvm-sync-*`) and get golden vectors.
+7. **Honest limits in the docs.**
+
+## 2. Architecture: three layers
+
+1. **Engine** - pure logic, no network, no disk. Takes events, verifies signatures, compares versions, resolves
+   conflicts, plans actions, recovers. `explain()` and `preview()` read from it. Tested on simulated replicas.
+2. **File system adapter** - scanner, watcher, atomic replace, on-disk log, fsync, trash.
+3. **Transport** - hromada (`pvm-sync-*`); in tests a simulated in-memory network.
+
+## 3. Terms
+
+| Term | Meaning |
+|---|---|
+| Folder | a shared set of files, `folderId` (128 bits) |
+| Replica | the folder on one machine: `replicaId` (an ed25519 public key) |
+| Epoch | one incarnation of a replica (random 128 bits); a restore or a clone starts a new one |
+| Actor | `(replicaId, epoch)` - the key in version vectors |
+| Principal | a device's `mainDevId`; slots are recognised by a slot attestation; names are for display only |
+| Record | an immutable signed operation; `recordId = (replicaId, epoch, counter)` |
+| Vector | `{actor: counter}`, the causal context of a version |
+| Resolution | a conflict resolution; `resolutionId = hash(sorted parents)` |
+| Chunk | a content-defined piece of a file (hromada `dropCut`, 16/64/256 KiB), addressed by SHA-256 |
+
+## 4. Modes, access, revocation
+
+**My mode** (public API, local policy):
+
+| Mode | My changes | Others' changes |
+|---|---|---|
+| `both` | announced | applied |
+| `send` | announced | ignored; `override` re-announces mine as newest |
+| `receive` | kept as "local", not announced | applied; `revert` puts local ones in the trash and takes the network's |
+
+**Two levels of access:**
+
+- **Who may write is folder-wide.** The folder has an ACL made of signed records by the folder's **owners** (at first
+  the creator; an owner can add owners). Every replica decides whose records count by the same ACL, so they converge.
+- **Who may read from me, and my mode, are local.** Whom I serve data to, and `send`/`receive`, are my policy; the
+  divergence there is deliberate and documented.
+
+Public configuration stays one line: `with: { nas: "receive", laptop: "both", guest: { mode: "receive", until } }`. On an
+owner it is published as the ACL; on any replica it also sets whom it serves. Internally: rights `read`, `write`
+(records the member authored are accepted) and `relay` (records it forwards are accepted; each author is checked by
+signature and must have `write`).
+
+**Revocation and `until` for writing work by cutoff, not by clocks.** When a replica learns that A was revoked or that
+A's `until` passed, it publishes a signed `cutoff {A, epoch, maxCounter}` with the highest counter of A it had accepted.
+The effective cutoff is the **maximum** over all such records - the same everywhere. A's records up to it are accepted
+by all, above it by none. So any change of A that at least one honest replica accepted before the revocation survives
+everywhere; nothing newer does. Cost (documented): offline changes of A that nobody saw before the revocation are not
+taken; they stay on A's disk and can be taken if A is let back in. `until` for reading is checked on every
+`pvm-sync-*` call and every chunk request by each side on its own clock. A guest keeps what it already copied.
+
+**Invitations.** `share` sends `pvm-sync-offer`; the other side confirms with `accept`. Nothing is written to a disk
+without its owner's consent; a folder syncs between two replicas only when each has a grant for the other.
+
+**Principal.** `mainDevId`. hromada 5.6 adds a slot attestation: the main key signs
+`"hromada-slot/1" | meshId | mainDevId | slotDevId | slot`. Access holds only while neither the slot nor `mainDevId`
+is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names give a warning.
+
+## 5. Replica identity
+
+- **Marker** `.hromada/folder`: `folderId`, `replicaId`, current epoch, and a fingerprint
+  `sha256(mainDevId + realpath + st.dev + st.ino of the root)` (without `ino` when it is 0, as on FAT).
+- **Fingerprint mismatch** (copied with a USB stick, a backup, another disk) -> new epoch, full scan.
+- **Counter** per actor, only ever grows. A high-water mark with headroom (+1000) is fsynced before use, so after a crash
+  it jumps forward, never back. A file returning from the ignore list gets a fresh counter.
+- **Rollback detection.** Every replica keeps durably the highest counter it saw per actor. In `hello` a replica states
+  its own; a peer that has seen a higher one reports a rollback -> the replica closes the epoch and starts a new one, and
+  takes its own forgotten records of the old epoch as foreign.
+- **Closing an epoch** is a signed `close {epoch, finalCounter}`; records of a closed epoch above `finalCounter` are
+  rejected by everyone, so two clones cannot both continue it.
+- **Clone quarantine** when (a) in `hello` another machine claims our `replicaId`, or (b) any machine sees two different
+  signed records with the same `recordId` - cryptographic proof even without the clones meeting. The witness stops
+  taking new records of that actor, keeps both versions as a conflict and tells both clones; they pause, get new
+  replica ids (the old actor is closed for good but stays in vectors as an ancestor), rescan.
+
+## 6. Log and versions
+
+- **Record**: `{kind, replicaId, epoch, counter, ...}`, kinds `put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`,
+  `close`. Immutable; forwarded unchanged.
+- **Local log** of a replica: its own and received records; `localLogSeq` is a position in it. **A peer's cursor** is
+  `(generation, seq)` in *my* log; an unknown generation or a compacted seq means **snapshot + resync**.
+- **On disk**: recpack-packed records in frames with a length and a checksum, plus a generation id; after a torn append
+  the tail is cut back to the last whole frame. Snapshots: tmp -> fsync -> rename.
+- **Signatures** (SPEC.md): records are grouped in batches (one record for an ordinary edit, many for a first scan). The
+  author signs the RFC 9162 Merkle root of the batch with its ed25519 key, together with the domain
+  `"hromada-sync/1"`, `meshId`, `folderId`, the actor and the counter range. Every live record keeps its inclusion
+  proof (at most 8 hashes; batches hold at most 256 records), so after compaction any surviving record is verified on
+  its own. Counters inside a batch are contiguous; duplicates or gaps reject the batch.
+- **Completeness.** Counters are contiguous per actor, so a gap is visible and can be asked for elsewhere. A snapshot
+  states its coverage per actor, compared with what other peers announce. A relay with the right to forward can
+  **withhold** records but not forge them; in v1 that is an availability issue, not an integrity one, and SECURITY.md
+  says so.
+- **Comparison**: a newer remote vector -> apply; mine newer -> nothing; concurrent -> conflict.
+
+## 7. Conflicts
+
+1. **Same SHA, no conflict.** Vectors merge.
+2. **The result depends only on the set of leaf versions**, not on the order they were merged in pairs. The winner is
+   the maximum by a total order (`mtime`, then `replicaId`, then `epoch`); conflict copies are the set of losers.
+3. **`resolve` record**: `{parents (canonically sorted), winner, copies, v: merge(...)}`; its `recordId` is the usual
+   one, its `resolutionId = hash(sorted parents)`, so equal resolutions from different machines are recognised as equal
+   even though their records differ. Kept in the log and replayed after a restart, never re-derived from mtimes.
+4. **Conflict copy**: id `SHA256(folderId | path | losingVersionId)`, name
+   `name.sync-conflict-<UTC mtime of the loser>-<6 hex of that id>.ext` - one copy per losing version, whatever the DAG.
+5. **Order of application.** Wait for the copy to be saved before placing the winner **only** when this machine holds
+   the losing version as its current file. For a third machine the copy is an ordinary path: it may have been deleted
+   legally since, and if no peer has its chunks it shows as "unavailable" and blocks nothing.
+6. Edit vs delete: the edit wins, the file comes back. File vs folder: the folder stays, the file becomes a conflict
+   copy. Names differing only in case on a case-insensitive file system: a conflict, never an overwrite. A local edit
+   in `receive` mode vs a remote version: the local one becomes a local-only conflict copy.
+
+## 8. File system
+
+- **Scanner**: if `size`, `mtime` and `ino` match, no hashing. Hashing in `worker_threads`; `stat` before and after
+  reading, retried (bounded) if the file changed while hashed; a file still being written waits until size and mtime are
+  stable twice. Full pass at start and hourly.
+- **Watcher (adaptive, after benchmarks)**: macOS and Windows `fs.watch({recursive: true})`, events filtered by the
+  ignore rules; Linux the recursive watch or our own walk that skips ignored trees, whichever measures better; on
+  ENOSPC/EMFILE a pass every 60 s and advice on `fs.inotify.max_user_watches`. Debounce 1 s of quiet, at most 10 s.
+- **Atomic replace with a journal**: (0) journal entry `{path, trashPath, partPath, expectedStat}` + fsync;
+  (1) `rename(target -> .hromada-trash/...)`; (2) compare the stat of the moved file - if it changed, the user just
+  edited it and it becomes a conflict copy; (3) `rename(.part -> target)`, set mtime and exec bit, fsync file and
+  directory; on failure move the file back from the trash; if that fails too, mark the path "replace pending" (the
+  scanner does not treat it as deleted) and raise an event; (4) update the index, clear the journal entry. After a
+  restart each open entry is finished (if `.part` checks out by SHA) or rolled back. Path and `realpath` of the parent
+  are checked before writing and again before the rename; `O_NOFOLLOW` where available; sync never creates or follows
+  links.
+- **Folders**: empty folders sync; a folder is removed last and only when empty; one with ignored or unknown content
+  stays.
+- **Ignore**: `.hromada-ignore` (a gitignore subset) syncs; machine-only rules in `.hromada/ignore.local`; built in:
+  `.hromada/`, `.hromada-trash/`, `*.part`, `.DS_Store`, `Thumbs.db`, `desktop.ini`. A file that becomes ignored turns
+  **unmanaged**: inactive, last vector kept, no delete record. When unignored its new version is
+  `merge(old vector) + new counter`.
+- **Chunk index**: `sha -> locations` over the folder **and the trash**; the trash is the chunk cache, no second copy.
+- Names impossible on this OS get the status "cannot be created here", never a silent rename. EBUSY: retry later.
+
+## 9. Network (additions only)
+
+- `pvm-sync-hello`: version, `folderId`, `replicaId`, epoch, mode, cursors, high-water marks, slot attestation. Checks
+  access and `until`, catches clones and rollbacks.
+- `pvm-sync-index`: a page of signed records after a cursor (recpack-packed), or a snapshot when the cursor is gone.
+- `pvm-sync-blocks`: chunks by SHA, or a batch of small files; every chunk checked by SHA. Same transport as drop:
+  hold/release, 16 MiB in flight.
+- `pvm-sync-offer`: an invitation to a folder.
+- Limits on page size, SHAs per request and path length. PROTOCOL notes and golden vectors for every message.
+- Queue order: folders, small files, large files, deletes last (so moves still find their chunks in place). Many
+  sources, least busy first, the next one on failure.
+
+## 10. Safety stops
+
+1. No marker (disk not mounted) -> the folder pauses.
+2. More than 50 % and more than 100 files gone in one pass -> pause until confirmed.
+3. Paths: `..`, absolute, drive letters, NUL, CON/NUL/COM1/LPT1, a trailing dot or space, over-long paths are refused.
+4. SHA-256 of every chunk and of the whole file.
+5. Write order: the index after the rename; the replace journal; atomic snapshots.
+6. Disk full and limits (`minFreeBytes`, `maxTempBytes`) -> stop, then continue where it stopped.
+7. One process per folder (a lock).
+8. Access and `until` on every call; signatures on every record.
+
+## 11. Security and threat model
+
+- Transport: Noise XX, AES-256-GCM and signed credentials from the mesh.
+- Records: signed Merkle batches with domain separation; a relay cannot forge another author's record.
+- Access: `mainDevId` plus slot attestations; the folder ACL; cutoffs; `until`; `revoke` acts at once.
+- Out of scope: a local process swapping directories during a write (Node has no `openat` for directories, and such a
+  process can already write into the folder); the mitigation is partial and SECURITY.md says so.
+- Honest limits: a guest keeps what it copied; a NAS in `receive` mode is **a replica with a trash, not a backup**
+  (ransomware's encryption syncs too); with a badly wrong clock the "wrong" version may win, but both are kept; a relay
+  can delay records but not forge them.
+
+## 12. Retention and GC
+
+- Trash: 30 days or `maxTrashBytes`; never the current version of a path; every removal recorded as `prune`.
+- Delete records go when every member has durably acknowledged them; the fallback is 180 days.
+- **GC floor**: the vector everyone had acknowledged at collection time goes into the snapshot. A replica coming back
+  compares its files with it: a file whose vector the floor covers was deleted while it was away - it goes to the trash
+  and does **not** come back; a file with an edit the network never saw stays (or becomes a conflict).
+- The log compacts to a snapshot with inclusion proofs.
+
+## 13. Speed and resources
+
+- v1 target: **100 000 files per folder** with a measured memory budget; more only after measurements.
+- Benchmark goals: an unchanged rescan in seconds; a save on one machine visible on another on a LAN in under 2 s; a
+  1 GiB folder rename moves 0 bytes of file data (index records are recpack-packed).
+- Disk limits: `minFreeBytes`, `maxTrashBytes`, `maxTempBytes`.
+
+## 14. Transparency
+
+- `explain(path)`: who changed it and when, why this version won, where the old one is, why a machine lags.
+- `preview()`: a dry run - what will change and be deleted, how many bytes will travel.
+- `status()`: `localChanges`, `pendingBlocks`, `conflicts`, `bytesReused`, `bytesTransferred`, `lastConvergedAt`,
+  per-peer `indexLag`, quarantine state.
+- Events: `file`, `conflict`, `paused`, `quarantine`, `error`, `offer`.
+
+## 15. Integration
+
+- Package `@hromada/sync`, repository `Olexan-art/sync`, Node 22.15+, ESM with types, Apache-2.0. Dependencies: peer
+  `hromada@^5.6`, `@hromada/recpack`.
+- hromada 5.6 (additions only): `mesh.on("member")`; slot attestations; `revoke(mainDevId)` covers slots; addresses
+  for extra slots if 0.4 shows they are needed.
+- API:
+  ```js
+  const docs = await syncFolder(mesh, { path, id, mode: "both", with: { nas: "receive", laptop: "both" } });
+  docs.status(); docs.explain(path); docs.preview(); docs.rescan(); docs.pause(); docs.resume();
+  docs.conflicts(); docs.trash.list(); docs.trash.restore(path); docs.revert(); docs.override();
+  await docs.stop();
+  ```
+- CLI `hromada-sync`: `add`, `share`, `accept`, `run`, `status`, `explain`, `preview`, `conflicts`,
+  `trash list|restore`, `pause|resume`, `revert`, `override`, `remove`. Same `~/.hromada`, `slot: "auto"`. Later
+  `hromada sync` in the main package hands over to `hromada-sync`.
+- MCP: `sync_status`, `sync_health`, `sync_explain`, `sync_preview`, `sync_conflicts`; `trash_restore`, `revert` and
+  `override` only with the person's explicit confirmation.
+- Docs: README (en, uk), SPEC, SECURITY, CHANGELOG, `examples/` with an AI prompt; the `/sync/` page on the docs site
+  with GIFs of real runs.
+
+## 16. Examples (also CI tests)
+
+1. Two laptops, `both`.
+2. A NAS replica, `receive`: a delete on the laptop lands in the NAS trash.
+3. Publishing to two servers, `send`.
+4. A conflict: both versions kept, exactly one copy, `explain` says why.
+5. Renaming a 1 GiB folder: 0 bytes of file data.
+6. Guest access with `until`.
+
+## 17. Testing
+
+- Unit and golden vectors: encoding, Merkle roots and proofs, batch signatures, vectors, resolve, copy names, messages.
+- Simulation fuzz, 3-5 replicas, thousands of scenarios. Invariants: replicas converge; no secured version is lost
+  before the policy prunes it; one copy per losing version; no endless exchange loops; every snapshot record verifies.
+- Scenarios: every merge order of 3-4 parallel versions gives one state; a three-way DAG of two resolves; C arriving
+  after the copy was deleted; forgery by a relay; a clone meeting directly and seen through a third machine; a rollback
+  without a collision; `.hromada/` restored from an old backup; cutoff vs forwarding; a delete before `secured`;
+  ignore and unignore; a snapshot after compaction; GC and a replica coming back.
+- Faults on a real disk: disk full, EBUSY, a crash at every replace step, a torn log append, a missing disk, a mass
+  delete.
+- CI on 6 machines (Windows, macOS, Linux x Node 22/24). A benchmark for section 13.
+
+## 18. Stages
+
+| Version | What | Done when |
+|---|---|---|
+| **0.1** | **Engine core and format**: canonical encoding, RFC 9162 Merkle, signed batches, actors and epochs, vectors, counters with a high-water mark, records (`put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`, `close`), conflict rules, clone and rollback detection, in-memory log and snapshot with proofs, an invariant checker. **The format freezes.** | invariants green in unit tests |
+| **0.2** | **Simulation**: 3-5 replicas, simulated network, offline/online, forwarding, every scenario of section 17, fuzz | fuzz green and stable |
+| **0.3** | **Real disk**: scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
+| **0.4** | **hromada**: hello, index, blocks; two real machines; hromada 5.6 (member event, slot attestation, revoke); slot reachability | examples 01 and 05 |
+| **0.5** | modes and rights, ACL, `until` and cutoffs, invitations, forwarding through a third machine, many sources | examples 02, 03, 06 |
+| **0.6** | adaptive watcher, hashing worker, small-file batches, benchmark and memory budget | the 100 000-file goals |
+| **0.7** | CLI, `explain`/`preview`, MCP with confirmations, disk limits, metrics, CI on 6 machines | all green, example 04 |
+| **1.0** | docs, the `/sync/` page, GIFs; publishing **only on the owner's instruction** | - |
+
+## 19. Not in v1
+
+Symlinks, ACLs and xattrs (only the exec bit travels); `fileId` and a `move` operation (field reserved); an untrusted
+node storing encrypted data (first candidate for v2); real backup snapshots with immutable retention; selective sync;
+phones; a tray GUI; encoding names that are impossible on an OS.
+
+## 20. Open questions and risks
+
+1. Whether extra hromada slots are reachable - checked at 0.4.
+2. How today's `revoke` treats slots - checked at 0.4, fixed in 5.6 if needed.
+3. The memory budget at 100 000 files - measured at 0.6; the index moves partly to disk if needed.
+4. Unstable inodes on FAT/exFAT - an extra rescan, never data loss.
+5. The cost of ed25519 and Merkle on a large first scan - measured at 0.6.
