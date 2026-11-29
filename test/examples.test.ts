@@ -14,7 +14,7 @@ const expect: Record<string, RegExp[]> = {
   "03-revoke-a-laptop.mjs": [/laptop may write now: false/, /write refused: not_allowed/, /nas: report\.txt\n/],
   "04-restore-from-backup.mjs": [/versions kept: 2/, /pc and laptop agree: true/],
   "05-two-real-folders.mjs": [/pc has: notes\.md, photos, photos\/cat\.jpg/, /2 versions of notes\.md on each side/, /moved to its trash/, /same files on both: true/],
-  "07-jsonld-site-sync.mjs": [/crawler: 500 pages, 500 with JSON-LD/, /repeats: .*Organization x1000/, /catalog\.rpk [\d.]+ KB \((?:[3-9]|\d{2,})x smaller than the JSON\)/, /laptop: catalog\.rpk arrived over the mesh, 500 pages, the same: true/, /\(3 of 500 pages changed\)/, /laptop rebuilt day 2 exactly: true/, /alert: \/product\/42 lost its price in JSON-LD/],
+  "07-jsonld-site-sync.mjs": [/crawler: 500 pages, 500 with JSON-LD/, /repeats: .*Organization x1000/, /catalog\.rpk [\d.]+ KB \((?:[3-9]|\d{2,})x smaller than the JSON\)/, /laptop: catalog\.rpk arrived over the mesh, 500 pages, the same: true/, /day 2: 1 pages not reached, kept as on day 1/, /\(3 of 500 pages changed\)/, /laptop rebuilt day 2 exactly: true/, /alert: \/product\/42 lost its price in JSON-LD/],
   "06-over-the-mesh.mjs": [/pc has notes.md: written on the laptop/, /laptop sees the edit: edited on the pc/, /peers of the laptop: 1/],
 };
 
