@@ -93,11 +93,13 @@ owner it is published as the ACL; on any replica it also sets whom it serves. In
 (records the member authored are accepted) and `relay` (records it forwards are accepted; each author is checked by
 signature and must have `write`).
 
-**Revocation and `until` for writing work by cutoff, not by clocks.** When a replica learns that A was revoked or that
-A's `until` passed, it publishes a signed `cutoff {A, epoch, maxCounter}` with the highest counter of A it had accepted.
-The effective cutoff is the **maximum** over all such records - the same everywhere. A's records up to it are accepted
-by all, above it by none. So any change of A that at least one honest replica accepted before the revocation survives
-everywhere; nothing newer does. Cost (documented): offline changes of A that nobody saw before the revocation are not
+**Revocation and `until` for writing work by cutoff, not by clocks** (SPEC 5.2, reworked in 0.2). Revocation covers the
+whole principal - every actor of it, including epochs nobody has seen yet, whose window starts empty. When a writer
+learns of it, it publishes a signed `cutoff {actor, maxCounter}` with the highest counter of each such actor it had
+accepted; the window of an actor is the **maximum** over those, raised further by causal closure (whatever an accepted
+record was written on counts too - a resolve advances its author's vector entry so that this shows). So any change that
+at least one honest replica accepted before the revocation survives everywhere, with everything it relied on; nothing
+newer does. A revoked principal publishes no cutoffs. Cost (documented): offline changes of A that nobody saw before the revocation are not
 taken; they stay on A's disk and can be taken if A is let back in. `until` for reading is checked on every
 `pvm-sync-*` call and every chunk request by each side on its own clock. A guest keeps what it already copied.
 
@@ -113,17 +115,29 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 - **Marker** `.hromada/folder`: `folderId`, `replicaId`, current epoch, and a fingerprint
   `sha256(mainDevId + realpath + st.dev + st.ino of the root)` (without `ino` when it is 0, as on FAT).
 - **Fingerprint mismatch** (copied with a USB stick, a backup, another disk) -> new epoch, full scan.
-- **Counter** per actor, only ever grows. A high-water mark with headroom (+1000) is fsynced before use, so after a crash
-  it jumps forward, never back. A file returning from the ignore list gets a fresh counter.
-- **Rollback detection.** Every replica keeps durably the highest counter it saw per actor. In `hello` a replica states
-  its own; a peer that has seen a higher one reports a rollback -> the replica closes the epoch and starts a new one, and
-  takes its own forgotten records of the old epoch as foreign.
-- **Closing an epoch** is a signed `close {epoch, finalCounter}`; records of a closed epoch above `finalCounter` are
-  rejected by everyone, so two clones cannot both continue it.
+- **Every start begins a new epoch** (changed in 0.2, replacing the persisted high-water mark). A vector entry says
+  "I hold everything of this actor up to n"; a replica restored from an old backup, or one that crashed before a write
+  was durable, would otherwise go on in the old epoch and claim records it never saw - the fuzz found exactly that loss.
+  A new epoch per start makes such claims impossible by construction; the counter lives only within one run. Cost:
+  vectors carry one entry per start of a replica that wrote to the path; the GC floor (0.3) folds old ones.
+- **Epochs are chained** (SPEC 5.0): the first records of a new epoch are `close` links to the earlier epochs of the
+  replica, as far as it holds them without a gap; nobody takes an epoch before the epochs it links. A link rejects
+  nothing (a clone going on in an old epoch is a fork, handled without loss). The fuzz found two losses that this
+  closes: an edit in a new epoch accepted without the copies its old epoch wrote, and a link past what the replica held,
+  which hid its own new epoch from itself.
+- **A record of our own actor at or past our counter** that we did not write (a live clone, a copy running elsewhere):
+  the replica starts a new epoch before writing anything.
+- **Rollback detection in `hello`** stays as a cheap extra: a peer that saw more of our actor than we hold tells us,
+  and we start a new epoch.
 - **Clone quarantine** when (a) in `hello` another machine claims our `replicaId`, or (b) any machine sees two different
   signed records with the same `recordId` - cryptographic proof even without the clones meeting. The witness stops
   taking new records of that actor, keeps both versions as a conflict and tells both clones; they pause, get new
   replica ids (the old actor is closed for good but stays in vectors as an ancestor), rescan.
+- **Forks in the state** (SPEC 5.3): a vector cannot tell two branches of one actor apart, so **all** versions of a forked
+  actor's epoch are never dominated through vectors (where the branches split cannot be told from what arrived) - only a resolve that names them settles them - and
+  each gets a conflict copy, even when it wins. References in `resolve` are exact (`vref`: id + record hash).
+- **Compaction keeps stubs**: a dropped record leaves its Merkle leaf hash, batch header, signature and proof, so a fork
+  it took part in stays provable after its body is gone (the fuzz found a loss without this).
 
 ## 6. Log and versions
 
@@ -188,7 +202,7 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 
 ## 9. Network (additions only)
 
-- `pvm-sync-hello`: version, `folderId`, `replicaId`, epoch, mode, cursors, high-water marks, slot attestation. Checks
+- `pvm-sync-hello`: version, `folderId`, `replicaId`, epoch, mode, cursors, the highest counter seen per actor, slot attestation. Checks
   access and `until`, catches clones and rollbacks.
 - `pvm-sync-index`: a page of signed records after a cursor (recpack-packed), or a snapshot when the cursor is gone.
 - `pvm-sync-blocks`: chunks by SHA, or a batch of small files; every chunk checked by SHA. Same transport as drop:
@@ -291,7 +305,7 @@ is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names
 
 | Version | What | Done when |
 |---|---|---|
-| **0.1** | **Engine core and format**: canonical encoding, RFC 9162 Merkle, signed batches, actors and epochs, vectors, counters with a high-water mark, records (`put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`, `close`), conflict rules, clone and rollback detection, in-memory log and snapshot with proofs, an invariant checker. **The format freezes.** | invariants green in unit tests |
+| **0.1** | **Engine core and format**: canonical encoding, RFC 9162 Merkle, signed batches, actors and epochs, vectors, a new epoch per start, records (`put`, `delete`, `resolve`, `prune`, `acl`, `cutoff`, `close`), conflict rules, clone and rollback detection, in-memory log and snapshot with proofs, an invariant checker. **The format freezes.** | invariants green in unit tests |
 | **0.2** | **Simulation**: 3-5 replicas, simulated network, offline/online, forwarding, every scenario of section 17, fuzz | fuzz green and stable |
 | **0.3** | **Real disk**: scanner, atomic replace with journal and fsync, trash, ignore, marker and fingerprint, chunk index, log frames, safety stops, fault injection | faults do not break the invariants |
 | **0.4** | **hromada**: hello, index, blocks; two real machines; hromada 5.6 (member event, slot attestation, revoke); slot reachability | examples 01 and 05 |
@@ -313,3 +327,8 @@ phones; a tray GUI; encoding names that are impossible on an OS.
 3. The memory budget at 100 000 files - measured at 0.6; the index moves partly to disk if needed.
 4. Unstable inodes on FAT/exFAT - an extra rescan, never data loss.
 5. The cost of ed25519 and Merkle on a large first scan - measured at 0.6.
+6. After partial resolutions a version can stand both at its path and in a copy (one resolution made the copy before a
+   later one let it win). Nothing is lost and all replicas agree; the duplicate copy stays for the user to delete.
+   Removing it automatically is unsafe (the copy may have been edited).
+7. (closed in 0.2) Records delivered out of order: a record counts only when every lower counter of its actor is held
+   (SPEC 5.0), so a resolve never counts without its copies and a gap waits instead of hiding a version.

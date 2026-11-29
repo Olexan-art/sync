@@ -8,7 +8,7 @@ import {
   fromHex,
   hex,
 } from "../src/enc.js";
-import { decodeRecord, encodeRecord, resolutionId, sortRefs, sortVector, type Ref, type SyncRecord } from "../src/record.js";
+import { decodeRecord, encodeRecord, resolutionId, sortVRefs, sortVector, type Ref, type SyncRecord, type VRef } from "../src/record.js";
 import { inclusionPath, merkleRoot, verifyInclusion } from "../src/merkle.js";
 import { decodeHeader, encodeHeader, proveRecord, replicaKey, signBatch, verifyBatch, verifyRecord } from "../src/batch.js";
 
@@ -53,6 +53,7 @@ test("strings: NFC only, valid UTF-8 only, never normalised on read", () => {
 const A = { replicaId: bytes(32, 0xaa), epoch: bytes(16, 0x01) };
 const B = { replicaId: bytes(32, 0xbb), epoch: bytes(16, 0x02) };
 const ref = (who: typeof A, counter: number): Ref => ({ ...who, counter });
+const vref = (who: typeof A, counter: number, h = counter): VRef => ({ ...who, counter, hash: bytes(32, h) });
 
 const file = (counter = 7): SyncRecord => ({
   kind: "put",
@@ -76,15 +77,16 @@ test("records: every kind round-trips byte for byte", () => {
     { kind: "delete", ...A, counter: 3, path: "old.txt", type: "file", vector: sortVector([ref(A, 3), ref(B, 9)]) },
     {
       kind: "resolve", ...A, counter: 4, path: "doc.txt", type: "file", mtime: 9, sha256: bytes(32, 0x55), size: 3, chunks: [{ len: 3, sha: bytes(32, 0x56) }],
-      vector: sortVector([ref(A, 2), ref(B, 2)]),
-      parents: sortRefs([ref(A, 2), ref(B, 2)]),
-      winner: ref(A, 2),
-      copies: [{ path: "doc.sync-conflict-20261129-120000-abcdef.txt", of: ref(B, 2) }],
+      vector: sortVector([ref(A, 4), ref(B, 2)]),
+      parents: sortVRefs([vref(A, 2), vref(B, 2)]),
+      winner: vref(A, 2),
+      copies: [{ path: "doc.sync-conflict-20261129-120000-abcdef.txt", of: vref(B, 2) }],
     },
     { kind: "prune", ...A, counter: 5, path: "x", vector: [ref(B, 1)] },
     { kind: "acl", ...A, counter: 6, subject: bytes(32, 0x44), rights: 3, until: 1_800_000_000_000, vector: [ref(A, 6)] },
     { kind: "cutoff", ...A, counter: 7, subject: B.replicaId, subjectEpoch: B.epoch, limit: 41 },
-    { kind: "close", ...A, counter: 8, limit: 8 },
+    { kind: "close", ...A, counter: 8, subjectEpoch: bytes(16, 9), limit: 8 },
+    { kind: "close", ...A, counter: 9, subject: B.replicaId, subjectEpoch: B.epoch },
   ];
   for (const r of samples) {
     const b = encodeRecord(r);
@@ -103,9 +105,9 @@ test("records: golden encoding of a delete (pins format 1)", () => {
 });
 
 test("records: zero values must be omitted, tags must increase, unknown tags fail", () => {
-  const good = encodeRecord({ kind: "close", ...A, counter: 1, limit: 2 });
+  const good = encodeRecord({ kind: "close", ...A, counter: 1, limit: 2, subjectEpoch: bytes(16, 9) });
   // limit = 0 written explicitly
-  const zero = new Writer().uint(1).uint(7).uint(2).bytes(A.replicaId).uint(3).bytes(A.epoch).uint(4).uint(1).uint(19).uint(0).done();
+  const zero = new Writer().uint(1).uint(7).uint(2).bytes(A.replicaId).uint(3).bytes(A.epoch).uint(4).uint(1).uint(19).uint(0).uint(20).bytes(bytes(16, 9)).done();
   assert.throws(() => decodeRecord(zero), code("zero_field"));
   // tags out of order: counter before epoch
   const order = new Writer().uint(1).uint(7).uint(2).bytes(A.replicaId).uint(4).uint(1).uint(3).bytes(A.epoch).done();
@@ -127,22 +129,24 @@ test("records: rules of SPEC section 2 are enforced", () => {
   assert.throws(() => encodeRecord({ ...f, type: "dir" }), code("bad_record"));
   assert.throws(() => encodeRecord({ ...f, subject: bytes(32, 1) }), code("bad_field"));
   assert.throws(() => encodeRecord({ kind: "acl", ...A, counter: 1 }), code("missing_field"));
-  const res: SyncRecord = { kind: "resolve", ...A, counter: 4, path: "d", type: "dir", mtime: 1, vector: [ref(A, 2)], parents: sortRefs([ref(A, 2), ref(B, 2)]), winner: ref(A, 2) };
+  const res: SyncRecord = { kind: "resolve", ...A, counter: 4, path: "d", type: "dir", mtime: 1, vector: [ref(A, 4)], parents: sortVRefs([vref(A, 2), vref(B, 2)]), winner: vref(A, 2) };
   assert.doesNotThrow(() => encodeRecord(res));
-  assert.throws(() => encodeRecord({ ...res, parents: [ref(A, 2)] }), code("bad_record"));
-  assert.doesNotThrow(() => encodeRecord({ ...res, winner: ref(A, 1) })); // an origin, not necessarily a parent
+  assert.throws(() => encodeRecord({ ...res, parents: [vref(A, 2)] }), code("bad_record"));
+  assert.doesNotThrow(() => encodeRecord({ ...res, winner: vref(A, 1) })); // an origin, not necessarily a parent
   assert.throws(() => encodeRecord({ ...res, type: undefined }), code("bad_record"));
   assert.throws(() => encodeRecord({ kind: "acl", ...A, counter: 6, subject: bytes(32, 1), vector: [ref(A, 5)] }), code("bad_record"));
-  assert.throws(() => encodeRecord({ ...res, copies: [{ path: "c", of: ref(A, 2) }] }), code("bad_record")); // a copy of the winner
-  const unsorted = sortRefs([ref(A, 2), ref(B, 2)]).reverse();
+  const unsorted = sortVRefs([vref(A, 2), vref(B, 2)]).reverse();
+  // two clones' records under one id are different parents
+  assert.doesNotThrow(() => encodeRecord({ ...res, parents: sortVRefs([vref(A, 2, 1), vref(A, 2, 9)]), winner: vref(A, 2, 9) }));
   assert.throws(() => encodeRecord({ ...res, parents: unsorted }), code("bad_order"));
 });
 
 test("resolutionId: independent of the order parents are given in", () => {
-  const x = resolutionId([ref(A, 2), ref(B, 5)]);
-  const y = resolutionId([ref(B, 5), ref(A, 2)]);
+  const x = resolutionId([vref(A, 2), vref(B, 5)]);
+  const y = resolutionId([vref(B, 5), vref(A, 2)]);
   assert.deepEqual(x, y);
-  assert.notDeepEqual(x, resolutionId([ref(A, 2), ref(B, 6)]));
+  assert.notDeepEqual(x, resolutionId([vref(A, 2), vref(B, 6)]));
+  assert.notDeepEqual(x, resolutionId([vref(A, 2), vref(B, 5, 77)]), "another record under the same id");
 });
 
 // ---------- Merkle (RFC 9162) ----------

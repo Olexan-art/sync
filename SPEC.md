@@ -13,6 +13,7 @@ never guesses. Golden vectors in `test/` pin every rule below.
 | `string` | `bytes` holding UTF-8 that is valid and already in Unicode **NFC**; anything else is rejected, never normalised on read |
 | `list<T>` | `uint` count, then the items; each list field defines its order, and an item out of order or repeated is rejected |
 | `ref` | a version reference: `bytes32 replicaId`, `bytes16 epoch`, `uint counter` (counter >= 1), written without length prefixes (48 raw bytes, then the counter) |
+| `vref` | an exact record reference: a `ref` followed by the 32 raw bytes of the SHA-256 of the record's encoding (clones can share a `ref`, never a `vref`) |
 
 ## 2. Records
 
@@ -39,14 +40,14 @@ A record is a sequence of fields `uint tag, value`:
 | 10 | `sha256` | bytes32 | of the whole file |
 | 11 | `chunks` | list<`uint len`, `bytes32 sha`> | in file order; lengths add up to `size`; each 1..262144 |
 | 12 | `vector` | list<`ref`> | sorted by `replicaId` then `epoch` (bytewise); one entry per actor |
-| 13 | `parents` | list<`ref`> | sorted bytewise by their encoding; at least 2; no repeats |
-| 14 | `winner` | ref | one of `parents` |
-| 15 | `copies` | list<`string path`, `ref of`> | sorted by path (UTF-8 bytes) |
-| 16 | `subject` | bytes32 | a member's `mainDevId` (acl) or an author's `replicaId` (cutoff) |
+| 13 | `parents` | list<`vref`> | sorted bytewise by their encoding; at least 2; no repeats |
+| 14 | `winner` | vref | the origin version whose content wins |
+| 15 | `copies` | list<`string path`, `vref of`> | sorted by path (UTF-8 bytes) |
+| 16 | `subject` | bytes32 | a member's `mainDevId` (acl); an author's `replicaId` (cutoff); close: the `replicaId` of the epoch it continues, when not its own |
 | 17 | `rights` | uint | bits: 1 read, 2 write, 4 relay, 8 owner; other bits must be 0 |
 | 18 | `until` | uint | milliseconds since 1970-01-01 UTC |
-| 19 | `limit` | uint | cutoff: the highest counter accepted; close: the final counter of the epoch |
-| 20 | `subjectEpoch` | bytes16 | cutoff: the epoch the limit applies to |
+| 19 | `limit` | uint | cutoff: the highest counter accepted; close: how far the continued epoch is held |
+| 20 | `subjectEpoch` | bytes16 | cutoff: the epoch the limit applies to; close: the epoch it continues |
 
 Fields by kind (R required, O optional, - not allowed); `kind`, `replicaId`, `epoch`, `counter` are required in all. A
 required `uint` field whose value is 0 is absent like any zero value (an absent `uint` reads as 0); a required field of
@@ -65,18 +66,19 @@ another type must be present and non-empty.
 | parents | - | - | R | - | - | - | - |
 | winner | - | - | R | - | - | - | - |
 | copies | - | - | O | - | - | - | - |
-| subject | - | - | - | - | R | R | - |
+| subject | - | - | - | - | R | R | O |
 | rights | - | - | - | - | O | - | - |
 | until | - | - | - | - | O | - | - |
-| limit | - | - | - | - | - | R | R |
-| subjectEpoch | - | - | - | - | - | R | - |
+| limit | - | - | - | - | - | R | O |
+| subjectEpoch | - | - | - | - | - | R | R |
 
 A `put` or `resolve` of a directory has no `size`, `flags`, `sha256` or `chunks`; of a file it has `sha256`, and
 `chunks` exactly when `size > 0`. A `put`, `delete` or `acl` is a new version by its author, so its `vector` holds the
-author's actor with the record's own `counter`. A `resolve` does not advance anything: its `vector` is the merge of the
-parents' vectors, and it carries the winner's content so that it stands alone. `winner` and every copy's `of` name
-**origin versions** - `put` records holding the content - not intermediate resolves; no copy is of the winner; copy
-paths are unique. `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<ref> parents)`.
+author's actor with the record's own `counter`. A `resolve` is a new version too: its `vector` is the merge of the parents'
+vectors plus its author's entry (so whatever is built on a resolve shows it in its vector), and it carries the winner's
+content so that it stands alone. `winner` and every copy's `of` name
+**origin versions** - `put` records holding the content - not intermediate resolves; copy paths are unique (a copy
+of the winner appears only for a fork version, 5.3). `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<vref> parents)`.
 
 ## 3. Merkle tree (RFC 9162, section 2.1)
 
@@ -113,11 +115,28 @@ Batch header (fields as in section 2, its own tag space, all required):
   `i` has counter `firstCounter + i`, and the Merkle root of the records equals `root`.
 - A record kept alone (after compaction) is valid with its batch header, the signature and its inclusion proof.
 - Two valid records with the same `(replicaId, epoch, counter)` and different encodings prove a clone (PLAN.md 5).
+- **Stub**: what compaction keeps of a dropped record - `{leaf, proof}` with `leaf = H(0x00 || record)`. It is valid
+  with the header and signature when `leaf` verifies at `leafIndex` (RFC 9162 2.1.3.2 from the leaf hash). It proves the
+  author signed exactly that record under `(replicaId, epoch, firstCounter + leafIndex)`, so two different leaves for
+  one id prove a fork even after the bodies are gone. Fork evidence compares leaf hashes, of records and stubs alike.
 
 ## 5. Meaning (rules every replica applies the same way)
 
 The state of a folder is a **pure function of the set of valid records** a replica holds: the order they arrived in
 never matters. A replica recomputes it from the set; it never keeps a result that another arrival order would not give.
+
+### 5.0 Contiguity
+
+A record counts only when every lower counter of its actor `(replicaId, epoch)` is held, as a record or as a stub
+(section 4). A gap leaves the later records waiting, whatever order they arrived in; so a `resolve` never counts without
+the copies its author wrote before it, and an edit never counts without the history it was made on.
+
+**Epochs are chained.** Every start of a replica begins a new epoch, and the first records of an epoch are `close`
+links: "this epoch continues epoch `subjectEpoch` (of `subject`, default the same replica) as held up to `limit`". A
+record counts only when every epoch its epoch links to is held up to the link's limit (and, in turn, its own links). A
+`close` rejects nothing: a clone that goes on in a linked epoch is handled as a fork (5.3). A replica links only as far
+as the old epoch **counts** for it (held without a gap, with its own chain complete), and not at all when nothing of
+it counts: a link further than that would hide its own new epoch from itself.
 
 ### 5.1 Vectors
 
@@ -131,38 +150,50 @@ Inputs: the folder's genesis owner (a principal, given with the folder) and a `p
 
 - **Owners**: the genesis owner, plus the subject of every accepted `acl` with the owner bit.
 - **Writers**: owners, plus the subject of every accepted `acl` that **ever** granted write. Write rights only grow;
-  they are taken away by cutoffs, never by a later `acl` alone.
-- **Cutoff of an actor**: exists only if an owner published a `cutoff` for it; its limit is then the **maximum** of the
-  limits of all accepted cutoffs for it by writers other than the actor's own principal. A writer that learns of an
-  owner's cutoff publishes its own with the highest counter of that actor it had accepted, so every change some honest
-  replica took survives everywhere, and nothing later does.
-- **Close**: an actor's `close` ends its epoch at `limit`; with two closes (a clone), the smaller limit counts.
-- A record is **accepted** when its author's principal is a writer (an owner, for `acl`), its counter is within the
-  author's cutoff and close (if any), and - for `cutoff` and `acl` - the same holds for the author. `close` needs only
-  that its author is the actor it closes. These rules refer to each other; a replica iterates them to a fixed point.
+  they are taken away by revocation, below.
+- **Revoked**: a principal (not the genesis owner) with an accepted `acl` head - among its `acl` versions, one no other
+  dominates - without write. Revocation covers **every actor** of the principal, including ones nobody had seen yet.
+- **Window of a revoked actor**: its records count up to a limit, the maximum of (a) the limits of accepted `cutoff`
+  records for it by writers other than its own principal, and (b) every counter of it that an accepted record's
+  `vector` holds (causal closure: what an accepted record was written on counts too). Without either, none of its
+  records count. A writer that learns of a revocation publishes a `cutoff` with the highest counter of each such actor
+  it had accepted, so every change some honest replica took survives everywhere, and nothing later does. A revoked
+  principal publishes no cutoffs (its own records are outside its window).
+- A record is **accepted** when its author's principal is a writer (an owner, for `acl`) and, if that principal is
+  revoked, the record is within its actor's window. `close` records always count. These rules refer to each other; a
+  replica iterates them to a fixed point.
 
 ### 5.3 Heads of a path
 
-The accepted `put`, `delete` and `resolve` records of a path form its versions. The **heads** are those no other version
-dominates; versions with equal vectors are all heads. One head, or several with the same content (type, size, flags,
+The accepted `put`, `delete` and `resolve` records of a path form its versions. A version named among the `parents`
+of an accepted `resolve` is **settled** - its fate (winner or copy) is recorded there - and is never a head, even when
+vectors cannot show it (a fork version). The **heads** are the other versions that no other
+unsettled version dominates; versions with equal vectors are all heads.
+
+**Forks.** When an actor has two different valid records under one `(replicaId, epoch, counter)` (a clone), its fork
+point is the smallest such counter. **All** its `put` and `delete` records are **fork versions** (the first diverging
+record of a branch may never have reached anyone, so the real split cannot be told from what arrived): a vector cannot
+tell the branches apart, so no vector dominates them; a fork version stops being a head only when it is settled. One head, or several with the same content (type, size, flags,
 sha256), is a settled path. Otherwise the path is **in conflict**.
 
 ### 5.4 Conflicts
 
 Every head has an **origin**: itself for a `put` or `delete`, its `winner` for a `resolve`. Heads are ordered by:
-rank (directory 3, file 2, deleted 1), then `mtime`, then the origin's `replicaId`, `epoch` (bytewise) and `counter`,
-then the SHA-256 of the record's encoding; the largest wins. So an edit beats a delete, a directory beats a file, and
+rank (directory 3, file 2, deleted 1), then `mtime`, then the origin's `replicaId`, `epoch` (bytewise), `counter` and
+hash, then the SHA-256 of the head record's encoding; the largest wins. So an edit beats a delete, a directory beats a file, and
 the outcome depends only on the set of heads.
 
-Every losing head whose content is a file becomes a **conflict copy** of its origin:
+Every losing head whose content is a file **and differs from the winner's** becomes a **conflict copy** of its origin,
+and so does every fork version with file content, the winner included (one copy per origin):
 
-- `copyId = SHA-256("hromada-sync/1 copy" 0x00 || folderId || string path || ref origin)`;
+- `copyId = SHA-256("hromada-sync/1 copy" 0x00 || folderId || string path || vref origin)`;
 - the copy's path is the original's directory plus `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<first 6 hex of
   copyId><ext>`, where the time is the origin's `mtime` in UTC and `<ext>` is the last `.`-suffix of the name (none for
   names without one or starting with their only dot);
 - until some replica records it, the copy is a **virtual** head of that path with an empty vector, so any real record
   there (the resolver's `put` of the copy, a later edit or delete) supersedes it.
 
-A writer that sees a conflict publishes a `resolve` (parents: the heads; winner: the winning origin; the winner's content;
-`vector`: the merge of the heads) together with a `put` for each copy. Equal resolutions from different writers have equal
-vectors and content and settle as one.
+A writer that sees a conflict publishes a `put` for each copy and **then** a `resolve` (parents: the heads; winner: the
+winning origin; the winner's content; `vector`: the merge of the heads plus its own entry). The order matters: a cutoff or a close keeps a
+prefix of an author's records, so a resolve that counts always comes with the copies it relies on. Equal resolutions from different writers carry the same content, so
+they settle as one (5.3).

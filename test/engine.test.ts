@@ -203,21 +203,30 @@ test("revoke: what an honest replica accepted survives everywhere, nothing later
   assert.equal(digest(a!), digest(c!));
 });
 
-test("close: an epoch ends where it was closed; a clone continuing it is refused", () => {
+test("epochs: a new epoch links the old one and waits for it; a clone continuing the old epoch loses nothing", () => {
   const [a, b] = folder(2);
   const key = replicaKey(seed(2)); // b's key, as a clone would have it
-  const clone = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch: new Uint8Array(16).fill(2), highWater: 0 });
+  const clone = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch: new Uint8Array(16).fill(2) });
   clone.receiveRecords(a!.records());
   b!.write("before.txt", file("ok", 1));
   b!.rotateEpoch();
   b!.write("after.txt", file("new epoch", 2));
   meshAll([a!, b!]);
   assert.ok(a!.view().has("before.txt") && a!.view().has("after.txt"));
-  // the clone writes in the closed epoch, beyond the close
+  // the clone writes in the old epoch: its records collide with b's (a fork) or go beyond - nothing is lost either way
   for (let i = 0; i < 3; i++) clone.write(`clone-${i}.txt`, file(`c${i}`, 10 + i));
   share(clone, a!);
   const v = a!.view();
-  assert.ok(![...v.keys()].some((k) => k.startsWith("clone-2")), "past the close: refused");
+  for (const p of ["before.txt", "after.txt", "clone-0.txt", "clone-1.txt", "clone-2.txt"]) assert.ok(v.has(p), p);
+  // b's new epoch is not taken without the old one
+  const c = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: replicaKey(seed(30)) });
+  b!.flush();
+  const recs = b!.records().map((x) => ({ x, r: decodeRecord(x.bytes) }));
+  c.receiveRecords(a!.records().filter((x) => decodeRecord(x.bytes).replicaId[0] !== b!.replicaId[0]));
+  c.receiveRecords(recs.filter(({ r }) => Buffer.compare(Buffer.from(r.epoch), Buffer.from(b!.actor.epoch)) === 0).map(({ x }) => x));
+  assert.equal(c.view().has("after.txt"), false, "waits for the epoch it continues");
+  c.receiveRecords(recs.map(({ x }) => x));
+  assert.equal(c.view().has("after.txt"), true);
 });
 
 test("equivocation: two records with one id are noticed, and the view is the same whichever came first", () => {
@@ -260,24 +269,31 @@ test("snapshot: heads and policy only, verified record by record, the same state
   assert.ok(snap.records.length < a!.records().length);
   const n = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: replicaKey(seed(50)) });
   n.receiveRecords(snap.records);
+  n.receiveStubs(snap.stubs);
   assert.equal(digest(n), digest(a!));
   assert.equal(n.view().has("f0.txt"), false);
 });
 
-test("high-water mark: persisted before use; a restart continues above it", () => {
-  const [a] = folder(1);
-  const marks: number[] = [];
-  const key = replicaKey(seed(3));
-  const epoch = new Uint8Array(16).fill(3);
-  a!.grant(hex(key.replicaId), RIGHTS.write);
-  a!.flush();
-  const r = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch, headroom: 10, onHighWater: (h) => marks.push(h.highWater) });
-  r.receiveRecords(a!.records());
-  for (let i = 0; i < 12; i++) r.write(`f${i}`, file(`${i}`, i + 1));
-  assert.deepEqual(marks, [10, 20]);
-  const again = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch, highWater: marks.at(-1)! });
-  again.receiveRecords(a!.records());
-  assert.equal(again.write("next", file("n", 1)).counter, 21);
+test("a restart begins a new epoch: a version written after a restore from an old backup never hides one it did not see", () => {
+  const [a, b] = folder(2);
+  b!.write("doc.txt", file("v1", 1));
+  meshAll([a!, b!]);
+  b!.flush();
+  const backup = b!.records();
+  b!.write("doc.txt", file("v2 - reached a, then b's disk was restored", 2));
+  share(b!, a!);
+  // b restored from the backup, offline: it writes before meeting anyone
+  const restored = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: b!.identity.key });
+  restored.receiveRecords(backup);
+  restored.write("doc.txt", file("v3 - written after the restore", 3));
+  share(restored, a!);
+  share(a!, restored);
+  a!.resolveConflicts();
+  meshAll([a!, restored]);
+  const shas = [...a!.view().values()].map((e) => hex(e.sha256!));
+  assert.ok(shas.includes(hex(sha("v2 - reached a, then b's disk was restored"))), "v2 survives as a copy");
+  assert.ok(shas.includes(hex(sha("v3 - written after the restore"))));
+  assert.equal(digest(a!), digest(restored));
 });
 
 test("rollback: a restored replica closes its epoch at what peers saw and goes on without colliding", () => {
@@ -286,14 +302,14 @@ test("rollback: a restored replica closes its epoch at what peers saw and goes o
   meshAll([a!, b!]);
   const actor = b!.actor;
   // b restored from an old backup: same key and epoch, an old high-water mark
-  const restored = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: replicaKey(seed(2)), epoch: actor.epoch, highWater: 1 });
+  const restored = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: replicaKey(seed(2)), epoch: actor.epoch, counter: 2 });
   // it remembers nothing it wrote: only what others authored
   const mine = new Set(b!.records().filter((x) => decodeRecord(x.bytes).replicaId[0] === b!.replicaId[0]).map((x) => hex(x.bytes)));
   restored.receiveRecords(a!.records().filter((x) => !mine.has(hex(x.bytes))));
   assert.equal(restored.seen(actor), 0);
   const peerSaw = a!.seen(actor);
   assert.ok(peerSaw > 2, "a peer has seen more than the restored replica claims");
-  restored.rotateEpoch(peerSaw);
+  restored.rotateEpoch();
   restored.write("after-restore", file("r", 9));
   const ev: ReplicaEvent[] = [];
   a!.on((e) => ev.push(e));
@@ -336,4 +352,98 @@ test("resolutions never change the outcome: equal mtimes, five writers, resolved
     for (const r of rs) assert.equal(summary(r), want, `trial ${trial}`);
     assert.equal(new Set(rs.map(digest)).size, 1);
   }
+});
+
+// ---------- regressions found by the fuzz of stage 0.2 ----------
+
+test("regression: an edit on a path in conflict resolves it first, so the losing version keeps its copy", () => {
+  const [a, b] = folder(2);
+  a!.write("p.txt", file("base", 1));
+  meshAll([a!, b!]);
+  a!.write("p.txt", file("mine", 5));
+  b!.write("p.txt", file("theirs", 9));
+  meshAll([a!, b!]);
+  a!.write("p.txt", file("edited on top", 10)); // no explicit resolve before
+  meshAll([a!, b!]);
+  const shas = [...a!.view().values()].map((e) => hex(e.sha256!));
+  assert.ok(shas.includes(hex(sha("mine"))), "the loser survives as a copy");
+  assert.deepEqual(a!.view().get("p.txt")!.sha256, sha("edited on top"));
+});
+
+test("regression: copies are written before their resolve (a cutoff keeps a prefix)", () => {
+  const [a, b] = folder(2);
+  a!.write("q.txt", file("base", 1));
+  meshAll([a!, b!]);
+  a!.write("q.txt", file("one", 5));
+  b!.write("q.txt", file("two", 9));
+  meshAll([a!, b!]);
+  const before = b!.identity.counter;
+  b!.resolveConflicts();
+  b!.flush();
+  const mine = b!.records().map((x) => decodeRecord(x.bytes)).filter((r) => r.counter >= before && Buffer.compare(Buffer.from(r.epoch), Buffer.from(b!.actor.epoch)) === 0);
+  const resolve = mine.find((r) => r.kind === "resolve")!;
+  const copy = mine.find((r) => r.kind === "put" && r.path!.includes("sync-conflict"))!;
+  assert.ok(copy.counter < resolve.counter);
+});
+
+test("regression: a fork stays visible after compaction (stubs), and both branches survive", () => {
+  const [a] = folder(1);
+  const key = replicaKey(seed(11));
+  a!.grant(hex(key.replicaId), RIGHTS.write);
+  a!.flush();
+  const epoch = new Uint8Array(16).fill(11);
+  const mk = () => {
+    const r = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch });
+    r.receiveRecords(a!.records());
+    return r;
+  };
+  const one = mk();
+  const two = mk();
+  one.write("f.txt", file("branch one", 3)); // counter 1 in both branches
+  two.write("g.txt", file("branch two", 3));
+  one.write("f.txt", file("branch one again", 4)); // supersedes its own counter 1
+  one.flush();
+  // one restarts: compaction drops its counter-1 record, keeping a stub
+  const snap = one.snapshot();
+  assert.ok(snap.stubs.length > 0);
+  const fresh = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key: replicaKey(seed(12)) });
+  fresh.receiveRecords(snap.records);
+  fresh.receiveStubs(snap.stubs);
+  two.flush();
+  fresh.receiveRecords(two.records());
+  assert.ok(fresh.state().forks.size > 0, "the fork is proven by a stub and a record");
+  assert.ok(fresh.view().has("g.txt"), "the other branch is not hidden");
+});
+
+test("regression: a replica that sees its own actor ahead of it starts a new epoch before writing", () => {
+  const [a] = folder(1);
+  const key = replicaKey(seed(13));
+  a!.grant(hex(key.replicaId), RIGHTS.write);
+  a!.flush();
+  const epoch = new Uint8Array(16).fill(13);
+  const one = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch });
+  const two = new Replica({ meshId, folderId, owner: hex(a!.replicaId), key, epoch });
+  for (const r of [one, two]) r.receiveRecords(a!.records());
+  for (let i = 0; i < 3; i++) one.write(`x${i}`, file(`x${i}`, i + 1));
+  one.flush();
+  two.receiveRecords(one.records());
+  const r = two.write("y", file("y", 9));
+  assert.notDeepEqual(r.epoch, epoch, "a new epoch");
+});
+
+test("regression: a record waits for every lower counter of its actor, whatever order they arrive in", () => {
+  const [a, b] = folder(2);
+  a!.write("w.txt", file("base", 1));
+  meshAll([a!, b!]);
+  const before = a!.identity.counter;
+  a!.write("w.txt", file("first", 2));
+  a!.write("w.txt", file("second", 3));
+  a!.flush();
+  const late = a!.records().filter((x) => decodeRecord(x.bytes).counter >= before);
+  const second = late.filter((x) => decodeRecord(x.bytes).counter === before + 1);
+  const first = late.filter((x) => decodeRecord(x.bytes).counter === before);
+  b!.receiveRecords(second);
+  assert.deepEqual(b!.view().get("w.txt")!.sha256, sha("base"), "the later record waits for the gap");
+  b!.receiveRecords(first);
+  assert.deepEqual(b!.view().get("w.txt")!.sha256, sha("second"));
 });

@@ -12,13 +12,17 @@ export interface Ref {
   epoch: Uint8Array;
   counter: number;
 }
+/** A reference to one exact record: its id and the SHA-256 of its encoding (two clones can share an id). */
+export interface VRef extends Ref {
+  hash: Uint8Array;
+}
 export interface Chunk {
   len: number;
   sha: Uint8Array;
 }
 export interface Copy {
   path: string;
-  of: Ref;
+  of: VRef;
 }
 export interface SyncRecord {
   kind: Kind;
@@ -33,8 +37,8 @@ export interface SyncRecord {
   sha256?: Uint8Array;
   chunks?: Chunk[];
   vector?: Ref[];
-  parents?: Ref[];
-  winner?: Ref;
+  parents?: VRef[];
+  winner?: VRef;
   copies?: Copy[];
   subject?: Uint8Array;
   /** Bits of RIGHTS. */
@@ -59,7 +63,7 @@ const ALLOWED: Record<Kind, Field[]> = {
   prune: [...BASE, "path", "vector"],
   acl: [...BASE, "subject", "rights", "until", "vector"],
   cutoff: [...BASE, "subject", "limit", "subjectEpoch"],
-  close: [...BASE, "limit"],
+  close: [...BASE, "subject", "limit", "subjectEpoch"],
 };
 const REQUIRED: Record<Kind, Field[]> = {
   put: ["path", "vector"],
@@ -68,7 +72,7 @@ const REQUIRED: Record<Kind, Field[]> = {
   prune: ["path", "vector"],
   acl: ["subject", "vector"],
   cutoff: ["subject", "subjectEpoch"],
-  close: [],
+  close: ["subjectEpoch"],
 };
 
 const bad = (code: string, msg?: string): never => {
@@ -89,7 +93,11 @@ export function checkPath(p: string): void {
 
 const refKey = (r: Ref) => new Writer().raw(r.replicaId).raw(r.epoch).uint(r.counter).done();
 const actorKey = (r: Ref) => new Writer().raw(r.replicaId).raw(r.epoch).done();
-const sameRef = (a: Ref, b: Ref) => a.counter === b.counter && equalBytes(a.replicaId, b.replicaId) && equalBytes(a.epoch, b.epoch);
+const vrefKey = (r: VRef) => new Writer().raw(r.replicaId).raw(r.epoch).uint(r.counter).raw(r.hash).done();
+const checkVRef = (r: VRef | undefined, what: string) => {
+  checkRef(r, what);
+  if (!isBytes(r!.hash, 32)) bad("bad_ref", `bad ${what} hash`);
+};
 const checkRef = (r: Ref | undefined, what: string) => {
   if (!r || !isBytes(r.replicaId, 32) || !isBytes(r.epoch, 16) || !isUint(r.counter) || r.counter < 1) bad("bad_ref", `bad ${what}`);
 };
@@ -132,7 +140,7 @@ export function checkRecord(r: SyncRecord): void {
   if (r.vector) {
     for (const v of r.vector) checkRef(v, "vector entry");
     for (let i = 1; i < r.vector.length; i++) if (compareBytes(actorKey(r.vector[i - 1]!), actorKey(r.vector[i]!)) >= 0) bad("bad_order", "vector must be sorted by actor, one entry each");
-    if (r.kind === "put" || r.kind === "delete" || r.kind === "acl") {
+    if (r.kind === "put" || r.kind === "delete" || r.kind === "acl" || r.kind === "resolve") {
       const self = r.vector.find((v) => equalBytes(v.replicaId, r.replicaId) && equalBytes(v.epoch, r.epoch));
       if (!self || self.counter !== r.counter) bad("bad_record", "a new version's vector holds its author at the record's counter");
     }
@@ -140,14 +148,13 @@ export function checkRecord(r: SyncRecord): void {
   if (r.kind === "resolve") {
     const ps = r.parents!;
     if (ps.length < 2) bad("bad_record", "a resolve has at least 2 parents");
-    for (const p of ps) checkRef(p, "parent");
-    for (let i = 1; i < ps.length; i++) if (compareBytes(refKey(ps[i - 1]!), refKey(ps[i]!)) >= 0) bad("bad_order", "parents must be sorted and unique");
-    checkRef(r.winner, "winner");
+    for (const p of ps) checkVRef(p, "parent");
+    for (let i = 1; i < ps.length; i++) if (compareBytes(vrefKey(ps[i - 1]!), vrefKey(ps[i]!)) >= 0) bad("bad_order", "parents must be sorted and unique");
+    checkVRef(r.winner, "winner");
     const cs = r.copies ?? [];
     for (const c of cs) {
       checkPath(c.path);
-      checkRef(c.of, "copy source");
-      if (sameRef(c.of, r.winner!)) bad("bad_record", "no copy is of the winner");
+      checkVRef(c.of, "copy source");
     }
     for (let i = 1; i < cs.length; i++) if (compareBytes(Buffer.from(cs[i - 1]!.path), Buffer.from(cs[i]!.path)) >= 0) bad("bad_order", "copies must be sorted by path, unique");
   }
@@ -177,6 +184,7 @@ function present(r: SyncRecord): Field[] {
 }
 
 const writeRef = (w: Writer, r: Ref) => w.raw(r.replicaId).raw(r.epoch).uint(r.counter);
+const writeVRef = (w: Writer, r: VRef) => writeRef(w, r).raw(r.hash);
 
 /** The canonical bytes of a record (SPEC.md section 2). Throws SyncFormatError for an invalid one. */
 export function encodeRecord(r: SyncRecord): Uint8Array {
@@ -197,15 +205,18 @@ export function encodeRecord(r: SyncRecord): Uint8Array {
     w.uint(T.chunks).uint(r.chunks!.length);
     for (const c of r.chunks!) w.uint(c.len).raw(c.sha);
   }
-  for (const f of ["vector", "parents"] as const) {
-    if (!has.has(f)) continue;
-    w.uint(T[f]).uint(r[f]!.length);
-    for (const v of r[f]!) writeRef(w, v);
+  if (has.has("vector")) {
+    w.uint(T.vector).uint(r.vector!.length);
+    for (const v of r.vector!) writeRef(w, v);
   }
-  if (has.has("winner")) writeRef(w.uint(T.winner), r.winner!);
+  if (has.has("parents")) {
+    w.uint(T.parents).uint(r.parents!.length);
+    for (const v of r.parents!) writeVRef(w, v);
+  }
+  if (has.has("winner")) writeVRef(w.uint(T.winner), r.winner!);
   if (has.has("copies")) {
     w.uint(T.copies).uint(r.copies!.length);
-    for (const c of r.copies!) writeRef(w.string(c.path), c.of);
+    for (const c of r.copies!) writeVRef(w.string(c.path), c.of);
   }
   if (has.has("subject")) w.uint(T.subject).bytes(r.subject!);
   if (has.has("rights")) w.uint(T.rights).uint(r.rights!);
@@ -221,6 +232,7 @@ const MAX_LIST = 1 << 20;
 export function decodeRecord(b: Uint8Array): SyncRecord {
   const rd = new Reader(b);
   const readRef = (): Ref => ({ replicaId: rd.raw(32).slice(), epoch: rd.raw(16).slice(), counter: rd.uint() });
+  const readVRef = (): VRef => ({ ...readRef(), hash: rd.raw(32).slice() });
   const count = () => {
     const n = rd.uint();
     if (n === 0) bad("zero_field", "an empty list must be omitted");
@@ -264,17 +276,20 @@ export function decodeRecord(b: Uint8Array): SyncRecord {
       case T.vector:
       case T.parents: {
         const n = count();
-        const list: Ref[] = [];
-        for (let i = 0; i < n; i++) list.push(readRef());
-        if (tag === T.vector) r.vector = list;
-        else r.parents = list;
+        if (tag === T.vector) {
+          r.vector = [];
+          for (let i = 0; i < n; i++) r.vector.push(readRef());
+        } else {
+          r.parents = [];
+          for (let i = 0; i < n; i++) r.parents.push(readVRef());
+        }
         break;
       }
-      case T.winner: r.winner = readRef(); break;
+      case T.winner: r.winner = readVRef(); break;
       case T.copies: {
         const n = count();
         r.copies = [];
-        for (let i = 0; i < n; i++) r.copies.push({ path: rd.string(MAX_PATH_BYTES), of: readRef() });
+        for (let i = 0; i < n; i++) r.copies.push({ path: rd.string(MAX_PATH_BYTES), of: readVRef() });
         break;
       }
       case T.subject: r.subject = rd.bytesN(32).slice(); break;
@@ -294,14 +309,18 @@ export function decodeRecord(b: Uint8Array): SyncRecord {
 }
 
 /** SPEC.md 2: the id that makes equal resolutions from different machines equal. */
-export function resolutionId(parents: readonly Ref[]): Uint8Array {
-  const sorted = [...parents].sort((a, b) => compareBytes(refKey(a), refKey(b)));
+export function resolutionId(parents: readonly VRef[]): Uint8Array {
+  const sorted = sortVRefs(parents);
   const w = new Writer().raw(new TextEncoder().encode("hromada-sync/1 resolution")).raw(new Uint8Array([0])).uint(sorted.length);
-  for (const p of sorted) writeRef(w, p);
+  for (const p of sorted) writeVRef(w, p);
   return new Uint8Array(createHash("sha256").update(w.done()).digest());
 }
 
 /** Sorts refs the canonical way for `parents` (by their encoding). */
 export const sortRefs = (refs: readonly Ref[]): Ref[] => [...refs].sort((a, b) => compareBytes(refKey(a), refKey(b)));
+/** Sorts exact references the canonical way for `parents` (by their encoding). */
+export const sortVRefs = (refs: readonly VRef[]): VRef[] => [...refs].sort((a, b) => compareBytes(vrefKey(a), vrefKey(b)));
+/** Whether two exact references name the same record. */
+export const sameVRef = (a: VRef, b: VRef): boolean => a.counter === b.counter && equalBytes(a.replicaId, b.replicaId) && equalBytes(a.epoch, b.epoch) && equalBytes(a.hash, b.hash);
 /** Sorts refs the canonical way for `vector` (by actor). */
 export const sortVector = (refs: readonly Ref[]): Ref[] => [...refs].sort((a, b) => compareBytes(actorKey(a), actorKey(b)));

@@ -3,8 +3,9 @@
 // the order records arrived in, so replicas holding the same set compute the same state.
 import { createHash } from "node:crypto";
 import { Writer, compareBytes, hex } from "./enc.js";
-import { RIGHTS, type Ref, type SyncRecord } from "./record.js";
+import { RIGHTS, type Ref, type SyncRecord, type VRef } from "./record.js";
 import { actorKey, compare, merge, refKey } from "./vector.js";
+import { leafHash } from "./merkle.js";
 
 /** A valid record as a replica holds it. */
 export interface Held {
@@ -34,19 +35,21 @@ export interface Content {
 /** A head of a path: a record (or a virtual copy) no other version dominates. */
 export interface Head {
   held?: Held;
-  /** The version whose content this is: the record itself, or a resolve's winner. */
-  origin: Ref;
+  /** The exact version whose content this is: the record itself, or a resolve's winner. */
+  origin: VRef;
   vector: Ref[];
   /** undefined: deleted. */
   content?: Content;
   virtual?: boolean;
+  /** A version of a forked actor past the fork (SPEC 5.3): only a resolve naming it settles it. */
+  fork?: boolean;
 }
 
 export interface Entry extends Content {
   path: string;
   /** The merge of all heads. */
   vector: Ref[];
-  origin: Ref;
+  origin: VRef;
   /** A conflict copy nobody has recorded yet. */
   virtual?: boolean;
 }
@@ -62,10 +65,10 @@ export interface Conflict {
 export interface Policy {
   owners: Set<string>;
   writers: Set<string>;
-  /** Effective cutoff limit per actor key (only where an owner published one). */
+  /** Principals whose write right was taken away (an `acl` head of theirs without write). */
+  revoked: Set<string>;
+  /** How far the records of each actor of a revoked principal count (absent: none of them). */
   cutoffs: Map<string, number>;
-  /** Close limit per actor key. */
-  closes: Map<string, number>;
 }
 
 export interface State {
@@ -75,6 +78,10 @@ export interface State {
   heads: Map<string, Head[]>;
   conflicts: Map<string, Conflict>;
   view: Map<string, Entry>;
+  /** Actors with two different records under one id (clones), and the first counter where they differ. */
+  forks: Map<string, number>;
+  /** Per actor: how far its records count here (contiguous and with its epoch chain complete; SPEC 5.0). */
+  usable: Map<string, number>;
 }
 
 const enc = new TextEncoder();
@@ -84,58 +91,58 @@ export function principalOf(f: Folder, replicaId: Uint8Array): string {
   return f.principalOf?.(replicaId) ?? hex(replicaId);
 }
 
-/** SPEC 5.2: owners, writers, cutoffs and closes, iterated to a fixed point. */
+/** SPEC 5.2: owners, writers, revocations and cutoffs, iterated to a fixed point. */
 export function computePolicy(f: Folder, all: readonly Held[]): { policy: Policy; ok: (h: Held) => boolean } {
-  const closes = new Map<string, number>();
-  for (const h of all)
-    if (h.rec.kind === "close") {
-      const k = actorKey(h.rec);
-      closes.set(k, Math.min(closes.get(k) ?? Number.POSITIVE_INFINITY, h.rec.limit ?? 0));
-    }
-  let policy: Policy = { owners: new Set([f.owner]), writers: new Set([f.owner]), cutoffs: new Map(), closes };
-  const within = (p: Policy, r: SyncRecord) => {
-    const k = actorKey(r);
-    const cut = p.cutoffs.get(k);
-    if (cut !== undefined && r.counter > cut) return false;
-    const close = p.closes.get(k);
-    if (close !== undefined && r.counter > close && r.kind !== "close") return false;
-    return true;
-  };
+  let policy: Policy = { owners: new Set([f.owner]), writers: new Set([f.owner]), revoked: new Set(), cutoffs: new Map() };
+  const who = (id: Uint8Array) => principalOf(f, id);
+  const within = (p: Policy, r: SyncRecord) => !p.revoked.has(who(r.replicaId)) || r.counter <= (p.cutoffs.get(actorKey(r)) ?? 0);
   const okIn = (p: Policy, h: Held): boolean => {
     const r = h.rec;
     if (r.kind === "close") return true;
     if (!within(p, r)) return false;
-    const who = principalOf(f, r.replicaId);
-    return r.kind === "acl" ? p.owners.has(who) : p.writers.has(who);
+    return r.kind === "acl" ? p.owners.has(who(r.replicaId)) : p.writers.has(who(r.replicaId));
   };
   const acls = all.filter((h) => h.rec.kind === "acl");
   const cuts = all.filter((h) => h.rec.kind === "cutoff");
   for (let round = 0; round < 64; round++) {
     const owners = new Set([f.owner]);
     const writers = new Set([f.owner]);
+    const bySubject = new Map<string, Held[]>();
     for (const h of acls) {
       if (!okIn(policy, h)) continue;
       const subject = hex(h.rec.subject!);
       const rights = h.rec.rights ?? 0;
       if (rights & RIGHTS.owner) owners.add(subject);
-      if (rights & (RIGHTS.write | RIGHTS.owner)) writers.add(subject);
+      if (rights & (RIGHTS.write | RIGHTS.owner)) writers.add(subject); // write rights only grow; revocation cuts
+      bySubject.set(subject, [...(bySubject.get(subject) ?? []), h]);
     }
     for (const o of owners) writers.add(o);
-    const byOwner = new Set<string>();
+    // revoked: some current acl of the principal (a head among its acl versions) lacks write
+    const revoked = new Set<string>();
+    for (const [subject, hs] of bySubject) {
+      if (subject === f.owner) continue;
+      const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
+      if (heads.some((x) => !((x.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)))) revoked.add(subject);
+    }
     const limits = new Map<string, number>();
+    const raise = (k: string, n: number) => limits.set(k, Math.max(limits.get(k) ?? 0, n));
+    // cutoffs published by writers (never by the actor's own principal)...
     for (const h of cuts) {
       const r = h.rec;
-      const author = principalOf(f, r.replicaId);
-      if (!within(policy, r) || !writers.has(author)) continue;
-      const target = { replicaId: r.subject!, epoch: r.subjectEpoch! };
-      if (author === principalOf(f, target.replicaId)) continue; // nobody extends their own window
-      const k = actorKey(target);
-      if (owners.has(author)) byOwner.add(k);
-      limits.set(k, Math.max(limits.get(k) ?? 0, r.limit ?? 0));
+      if (!within(policy, r) || !writers.has(who(r.replicaId))) continue;
+      if (who(r.replicaId) === who(r.subject!)) continue; // nobody extends their own window
+      raise(actorKey({ replicaId: r.subject!, epoch: r.subjectEpoch! }), r.limit ?? 0);
     }
-    const cutoffs = new Map([...limits].filter(([k]) => byOwner.has(k)));
-    const next: Policy = { owners, writers, cutoffs, closes };
-    const same = eqSet(owners, policy.owners) && eqSet(writers, policy.writers) && eqMap(cutoffs, policy.cutoffs);
+    // ...and causal closure: what an accepted record was written on counts too (a resolve advances its author's
+    // entry, so building on a resolve shows in the vector)
+    for (const h of all) {
+      if (!okIn(policy, h)) continue;
+      for (const v of h.rec.vector ?? []) if (revoked.has(who(v.replicaId))) raise(actorKey(v), v.counter);
+    }
+    const cutoffs = new Map<string, number>();
+    for (const [k, n] of limits) if (revoked.has(who(Uint8Array.from(Buffer.from(k.slice(0, 64), "hex"))))) cutoffs.set(k, n);
+    const next: Policy = { owners, writers, revoked, cutoffs };
+    const same = eqSet(owners, policy.owners) && eqSet(writers, policy.writers) && eqSet(revoked, policy.revoked) && eqMap(cutoffs, policy.cutoffs);
     policy = next;
     if (same) break;
   }
@@ -166,16 +173,19 @@ export function compareHeads(a: Head, b: Head): number {
     compareBytes(a.origin.replicaId, b.origin.replicaId) ||
     compareBytes(a.origin.epoch, b.origin.epoch) ||
     a.origin.counter - b.origin.counter ||
+    compareBytes(a.origin.hash, b.origin.hash) ||
     compareBytes(a.held?.hash ?? new Uint8Array(), b.held?.hash ?? new Uint8Array())
   );
 }
 
-const writeRef = (w: Writer, r: Ref) => w.raw(r.replicaId).raw(r.epoch).uint(r.counter);
+const writeVRef = (w: Writer, r: VRef) => w.raw(r.replicaId).raw(r.epoch).uint(r.counter).raw(r.hash);
+/** The key of one exact record. */
+export const exactKey = (r: Ref, hash: Uint8Array): string => `${refKey(r)}:${hex(hash)}`;
 
 /** SPEC 5.4: where the conflict copy of `origin` (a losing version of `path`) lives. */
-export function copyPath(folderId: Uint8Array, path: string, origin: Ref, mtime: number): string {
+export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime: number): string {
   const w = new Writer().raw(enc.encode("hromada-sync/1 copy")).raw(new Uint8Array([0])).raw(folderId).string(path);
-  const id = hex(new Uint8Array(createHash("sha256").update(writeRef(w, origin).done()).digest())).slice(0, 6);
+  const id = hex(new Uint8Array(createHash("sha256").update(writeVRef(w, origin).done()).digest())).slice(0, 6);
   const slash = path.lastIndexOf("/");
   const dir = path.slice(0, slash + 1);
   const name = path.slice(slash + 1);
@@ -187,9 +197,15 @@ export function copyPath(folderId: Uint8Array, path: string, origin: Ref, mtime:
   return `${dir}${stem}.sync-conflict-${t}-${id}${ext}`;
 }
 
-/** The maximal versions: none dominated by another; equal vectors all stay. */
-function maximal(versions: Head[]): Head[] {
-  return versions.filter((v) => !versions.some((w) => w !== v && compare(v.vector, w.vector) === "before"));
+/** The heads among the versions of a path (SPEC 5.3): a version an accepted resolve names as a parent is settled - its
+ * fate is recorded there - and is never a head; a fork version is never dominated through vectors (they cannot tell
+ * the two branches of one actor apart); any other version is a head unless another one dominates it. */
+function maximal(versions: Head[], named: Set<string>): Head[] {
+  return versions.filter((v) => {
+    if (named.has(exactKey(v.held!.rec, v.held!.hash))) return false;
+    if (v.fork) return true;
+    return !versions.some((w) => w !== v && !named.has(exactKey(w.held!.rec, w.held!.hash)) && compare(v.vector, w.vector) === "before");
+  });
 }
 
 function settle(f: Folder, path: string, heads: Head[]): { entry?: Entry; conflict?: Conflict } {
@@ -201,8 +217,12 @@ function settle(f: Folder, path: string, heads: Head[]): { entry?: Entry; confli
   if (keys.size === 1) return entry ? { entry } : {};
   const copies: Conflict["copies"] = [];
   const seen = new Set<string>();
-  for (const h of sorted.slice(1)) {
+  const winnerKey = contentKey(winner.content);
+  for (const h of sorted) {
     if (h.content?.type !== "file") continue;
+    // a fork version always gets a copy, even when it wins: a later edit by someone who never saw that branch may
+    // replace the path, and the copy keeps it; otherwise the winner needs none, nor a loser equal to it
+    if (!h.fork && (h === winner || contentKey(h.content) === winnerKey)) continue;
     const p = copyPath(f.folderId, path, h.origin, h.content.mtime);
     if (seen.has(p)) continue;
     seen.add(p);
@@ -212,21 +232,85 @@ function settle(f: Folder, path: string, heads: Head[]): { entry?: Entry; confli
 }
 
 /** The whole state of a folder from the records a replica holds. */
-export function computeState(f: Folder, all: readonly Held[]): State {
+export function computeState(f: Folder, held: readonly Held[], evidence?: ReadonlyMap<string, ReadonlySet<string>>): State {
+  // distinct signed Merkle leaves per record id: the records held and the stubs of compacted ones (the replica passes
+  // them as `evidence`; without it, the records alone)
+  let byId: ReadonlyMap<string, ReadonlySet<string>> | undefined = evidence;
+  if (!byId) {
+    const m = new Map<string, Set<string>>();
+    for (const h of held) {
+      const k = refKey(h.rec);
+      const set = m.get(k) ?? new Set<string>();
+      set.add(hex(leafHash(h.bytes)));
+      m.set(k, set);
+    }
+    byId = m;
+  }
+  // SPEC 5.0: a record counts only once every lower counter of its actor is here (as a record or a stub) - whatever
+  // order the network delivered them in, a resolve never counts without the copies written before it
+  const present = new Map<string, Set<number>>();
+  for (const k of byId.keys()) {
+    const i = k.lastIndexOf(":");
+    const actor = k.slice(0, i);
+    const set = present.get(actor) ?? new Set<number>();
+    set.add(Number(k.slice(i + 1)));
+    present.set(actor, set);
+  }
+  const prefix = new Map<string, number>();
+  for (const [actor, cs] of present) {
+    let n = 0;
+    while (cs.has(n + 1)) n++;
+    prefix.set(actor, n);
+  }
+  // ... and only once the epochs its epoch continues (its `close` links) are held up to where it picked up
+  const links = new Map<string, { actor: string; limit: number }[]>();
+  for (const h of held) {
+    if (h.rec.kind !== "close") continue;
+    const own = actorKey(h.rec);
+    const list = links.get(own) ?? [];
+    list.push({ actor: actorKey({ replicaId: h.rec.subject ?? h.rec.replicaId, epoch: h.rec.subjectEpoch! }), limit: h.rec.limit ?? 0 });
+    links.set(own, list);
+  }
+  const chained = new Map<string, boolean>();
+  const chainOk = (actor: string): boolean => {
+    const known = chained.get(actor);
+    if (known !== undefined) return known;
+    chained.set(actor, false); // a cycle never completes
+    // a link with limit 0 asks for nothing (nothing of the old epoch was built on)
+    const ok = (links.get(actor) ?? []).every((l) => l.limit === 0 || ((prefix.get(l.actor) ?? 0) >= l.limit && chainOk(l.actor)));
+    chained.set(actor, ok);
+    return ok;
+  };
+  const usable = new Map<string, number>();
+  for (const [actor, n] of prefix) usable.set(actor, chainOk(actor) ? n : 0);
+  const all = held.filter((h) => h.rec.counter <= (usable.get(actorKey(h.rec)) ?? 0));
   const { policy, ok } = computePolicy(f, all);
   const accepted = new Set(all.filter(ok));
+  const forks = new Map<string, number>();
+  for (const [k, leaves] of byId) {
+    if (leaves.size < 2) continue;
+    const i = k.lastIndexOf(":");
+    const actor = k.slice(0, i);
+    const c = Number(k.slice(i + 1));
+    forks.set(actor, Math.min(forks.get(actor) ?? c, c));
+  }
+  const named = new Set<string>();
+  for (const h of accepted) if (h.rec.kind === "resolve") for (const p of h.rec.parents!) named.add(exactKey(p, p.hash));
   const byPath = new Map<string, Head[]>();
   for (const h of accepted) {
     const r = h.rec;
     if (!isData(r.kind)) continue;
-    const origin: Ref = r.kind === "resolve" ? r.winner! : { replicaId: r.replicaId, epoch: r.epoch, counter: r.counter };
-    const head: Head = { held: h, origin, vector: r.vector!, ...(r.kind === "delete" ? {} : { content: contentOf(r)! }) };
+    const origin: VRef = r.kind === "resolve" ? r.winner! : { replicaId: r.replicaId, epoch: r.epoch, counter: r.counter, hash: h.hash };
+    // the whole epoch of a forked actor is suspect: where the branches really split cannot be told from what arrived
+    // (a branch's first diverging record may never have left it), so every put and delete of it is a fork version
+    const fork = r.kind !== "resolve" && forks.has(actorKey(r));
+    const head: Head = { held: h, origin, vector: r.vector!, ...(r.kind === "delete" ? {} : { content: contentOf(r)! }), ...(fork ? { fork: true } : {}) };
     const list = byPath.get(r.path!);
     if (list) list.push(head);
     else byPath.set(r.path!, [head]);
   }
   const heads = new Map<string, Head[]>();
-  for (const [p, vs] of byPath) heads.set(p, maximal(vs));
+  for (const [p, vs] of byPath) heads.set(p, maximal(vs, named));
 
   const view = new Map<string, Entry>();
   const conflicts = new Map<string, Conflict>();
@@ -246,7 +330,7 @@ export function computeState(f: Folder, all: readonly Held[]): State {
     const prev = view.get(c.path);
     if (!prev || compareHeads(head, { origin: prev.origin, vector: [], content: prev }) > 0) view.set(c.path, { path: c.path, ...head.content!, vector: [], origin: head.origin, virtual: true });
   }
-  return { policy, accepted, heads, conflicts, view };
+  return { policy, accepted, heads, conflicts, view, forks, usable };
 }
 
 /** A digest of a view: equal for replicas that agree on every path, content and vector. */
@@ -254,7 +338,7 @@ export function viewDigest(view: Map<string, Entry>): string {
   const h = createHash("sha256");
   for (const p of [...view.keys()].sort()) {
     const e = view.get(p)!;
-    h.update(`${p}\0${contentKey(e)}\0${e.mtime}\0${e.virtual ? 1 : 0}\0${e.vector.map(refKey).join(",")}\0${refKey(e.origin)}\n`);
+    h.update(`${p}\0${contentKey(e)}\0${e.mtime}\0${e.virtual ? 1 : 0}\0${e.vector.map(refKey).join(",")}\0${exactKey(e.origin, e.origin.hash)}\n`);
   }
   return h.digest("hex");
 }

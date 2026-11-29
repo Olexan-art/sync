@@ -8,7 +8,7 @@ export function checkInvariants(f: Folder, st: State): string[] {
   const out: string[] = [];
   for (const [path, hs] of st.heads) {
     if (!hs.length) out.push(`${path}: a path without heads`);
-    for (const a of hs) for (const b of hs) if (a !== b && compare(a.vector, b.vector) === "before") out.push(`${path}: a dominated version is a head`);
+    for (const a of hs) for (const b of hs) if (a !== b && !a.fork && compare(a.vector, b.vector) === "before") out.push(`${path}: a dominated version is a head`);
     const keys = new Set(hs.map((h) => contentKey(h.content)));
     if (keys.size > 1 !== st.conflicts.has(path)) out.push(`${path}: conflict state does not match its heads`);
   }
@@ -26,8 +26,6 @@ export function checkInvariants(f: Folder, st: State): string[] {
     const k = actorKey(h.rec);
     const cut = st.policy.cutoffs.get(k);
     if (cut !== undefined && h.rec.counter > cut && h.rec.kind !== "close") out.push(`accepted past a cutoff: ${k}:${h.rec.counter}`);
-    const close = st.policy.closes.get(k);
-    if (close !== undefined && h.rec.counter > close && h.rec.kind !== "close") out.push(`accepted past a close: ${k}:${h.rec.counter}`);
   }
   return out;
 }

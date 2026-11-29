@@ -47,10 +47,15 @@ export function inclusionPath(leaves: readonly Uint8Array[], m: number): Uint8Ar
 
 /** Checks that `leaf` is entry `index` of a tree of `size` entries with root `root` (RFC 9162 2.1.3.2). */
 export function verifyInclusion(leaf: Uint8Array, index: number, size: number, path: readonly Uint8Array[], root: Uint8Array): boolean {
-  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(size) || index < 0 || index >= size) return false;
+  return verifyLeafHash(leafHash(leaf), index, size, path, root);
+}
+
+/** verifyInclusion for a leaf known only by its hash (a compacted record's stub). */
+export function verifyLeafHash(leafH: Uint8Array, index: number, size: number, path: readonly Uint8Array[], root: Uint8Array): boolean {
+  if (leafH.length !== 32 || !Number.isSafeInteger(index) || !Number.isSafeInteger(size) || index < 0 || index >= size) return false;
   let fn = index;
   let sn = size - 1;
-  let r = leafHash(leaf);
+  let r = leafH;
   for (const p of path) {
     if (p.length !== 32 || sn === 0) return false;
     if (fn % 2 === 1 || fn === sn) {

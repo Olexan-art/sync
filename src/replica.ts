@@ -4,9 +4,9 @@
 // sit on top (PLAN.md section 2).
 import { createHash, randomBytes } from "node:crypto";
 import { equalBytes, hex } from "./enc.js";
-import { inclusionPath } from "./merkle.js";
-import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, type RecordProof, type ReplicaKey, type SignedBatch } from "./batch.js";
-import { encodeRecord, sortRefs, type Ref, type SyncRecord } from "./record.js";
+import { inclusionPath, leafHash } from "./merkle.js";
+import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type RecordProof, type ReplicaKey, type SignedBatch, type Stub } from "./batch.js";
+import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
 import { computeState, principalOf, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
 import { actorKey, bump, merge, refKey } from "./vector.js";
 
@@ -21,14 +21,14 @@ export class SyncError extends Error {
 export interface ReplicaOptions extends Folder {
   meshId: Uint8Array;
   key: ReplicaKey;
-  /** The epoch to continue; a new one when absent. */
+  /** Random bytes for new epochs (tests pass a seeded source). */
+  random?: (n: number) => Uint8Array;
+  /** Leave out: every start of a replica begins a new epoch (PLAN.md 5), so a version written after a restart, a crash
+   * or a restore from an old backup never claims records of the old epoch it does not hold. Given only to continue an
+   * epoch in the same run - tests, or a simulated live VM clone. */
   epoch?: Uint8Array;
-  /** The highest counter that may already have been used in `epoch` (persisted); counting goes on after it. */
-  highWater?: number;
-  /** Called before a counter beyond the persisted high-water mark is used; persist the value before returning. */
-  onHighWater?: (h: { epoch: Uint8Array; highWater: number }) => void;
-  /** How far ahead the high-water mark is reserved. */
-  headroom?: number;
+  /** The next counter of `epoch` (with `epoch`). */
+  counter?: number;
 }
 
 /** A record with what proves it: kept, forwarded, put in snapshots. */
@@ -44,6 +44,8 @@ export interface Snapshot {
   /** The highest counter held per actor key. */
   coverage: Record<string, number>;
   records: { bytes: Uint8Array; proof: RecordProof }[];
+  /** What is left of compacted records: enough to see a fork later. */
+  stubs: Stub[];
 }
 
 export type NewContent = { type: "file"; size: number; mtime: number; sha256: Uint8Array; chunks?: { len: number; sha: Uint8Array }[]; exec?: boolean } | { type: "dir"; mtime: number };
@@ -56,21 +58,23 @@ export class Replica {
   private key: ReplicaKey;
   private epoch: Uint8Array;
   private counter: number;
-  private highWater: number;
   private readonly store = new Map<string, Stored[]>();
+  /** Stubs of compacted records, by record id and leaf hash. */
+  private readonly stubStore = new Map<string, Map<string, Stub>>();
   private outbox: Stored[] = [];
   private cache: State | undefined;
   /** The highest counter ever accepted per actor key - never lowered (SPEC 5.2, cutoffs). */
   private readonly acceptedMax = new Map<string, number>();
   private readonly listeners: ((e: ReplicaEvent) => void)[] = [];
+  private readonly random: (n: number) => Uint8Array;
 
-  constructor(private readonly o: ReplicaOptions) {
+  constructor(o: ReplicaOptions) {
     this.folder = { folderId: o.folderId, owner: o.owner, ...(o.principalOf ? { principalOf: o.principalOf } : {}) };
     this.meshId = o.meshId;
     this.key = o.key;
-    this.epoch = o.epoch ?? new Uint8Array(randomBytes(16));
-    this.highWater = o.highWater ?? 0;
-    this.counter = this.highWater + 1;
+    this.random = o.random ?? ((n) => new Uint8Array(randomBytes(n)));
+    this.epoch = o.epoch ?? this.random(16);
+    this.counter = o.epoch ? (o.counter ?? 1) : 1;
   }
 
   get replicaId(): Uint8Array {
@@ -78,6 +82,10 @@ export class Replica {
   }
   get actor(): { replicaId: Uint8Array; epoch: Uint8Array } {
     return { replicaId: this.key.replicaId, epoch: this.epoch };
+  }
+  /** The key, the current epoch and the next counter (to continue the same epoch: a live clone in a simulation). */
+  get identity(): { key: ReplicaKey; epoch: Uint8Array; counter: number } {
+    return { key: this.key, epoch: this.epoch, counter: this.counter };
   }
   get principal(): string {
     return principalOf(this.folder, this.key.replicaId);
@@ -93,7 +101,7 @@ export class Replica {
 
   state(): State {
     if (!this.cache) {
-      this.cache = computeState(this.folder, [...this.store.values()].flat());
+      this.cache = computeState(this.folder, [...this.store.values()].flat(), this.evidence());
       for (const h of this.cache.accepted) {
         const k = actorKey(h.rec);
         if (h.rec.counter > (this.acceptedMax.get(k) ?? 0)) this.acceptedMax.set(k, h.rec.counter);
@@ -105,11 +113,29 @@ export class Replica {
     return this.state().view;
   }
   canWrite(): boolean {
-    return this.state().policy.writers.has(this.principal);
+    const p = this.state().policy;
+    return p.writers.has(this.principal) && !p.revoked.has(this.principal);
   }
   isOwner(): boolean {
     return this.state().policy.owners.has(this.principal);
   }
+  /** How far an actor's records count here (SPEC 5.0): what a new epoch of this replica can be built on. A link further
+   * than this would hide the new epoch from this replica itself until the rest arrived (the fuzz lost versions so). */
+  usablePrefix(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
+    return this.state().usable.get(actorKey(actor)) ?? 0;
+  }
+
+  /** How far this replica holds an actor without a gap (records and stubs). */
+  heldPrefix(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
+    const prefix = actorKey(actor) + ":";
+    const cs = new Set<number>();
+    for (const k of this.store.keys()) if (k.startsWith(prefix)) cs.add(Number(k.slice(prefix.length)));
+    for (const k of this.stubStore.keys()) if (k.startsWith(prefix)) cs.add(Number(k.slice(prefix.length)));
+    let n = 0;
+    while (cs.has(n + 1)) n++;
+    return n;
+  }
+
   /** The highest counter held of an actor (its high-water mark as this replica knows it). */
   seen(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
     let max = 0;
@@ -122,16 +148,19 @@ export class Replica {
 
   private next(): number {
     const c = this.counter;
-    if (c > this.highWater) {
-      const hw = c + (this.o.headroom ?? 1000) - 1;
-      this.o.onHighWater?.({ epoch: this.epoch, highWater: hw }); // persisted before the counter is used
-      this.highWater = hw;
-    }
     this.counter = c + 1;
     return c;
   }
 
   private author(fields: Omit<SyncRecord, "replicaId" | "epoch" | "counter">, withSelf: boolean): SyncRecord {
+    if (!this.linking) {
+      // a record of this very actor at or past our counter that we did not write: a live clone or a restored copy runs
+      // the same epoch elsewhere - go on in a new epoch before writing anything
+      if (this.seen(this.actor) >= this.counter) this.rotateEpoch();
+      // the first record of an epoch: link the earlier epochs of this replica first (SPEC 5.0), so nobody takes this
+      // epoch without the history it was written on
+      if (this.counter === 1) this.linkEarlier();
+    }
     const counter = this.next();
     const r = { ...fields, replicaId: this.key.replicaId, epoch: this.epoch, counter } as SyncRecord;
     if (withSelf) r.vector = bump(r.vector ?? [], this.actor, counter);
@@ -150,9 +179,10 @@ export class Replica {
     return merge(...(this.state().heads.get(path) ?? []).map((h) => h.vector));
   }
 
-  /** A new version of `path` on this replica. */
+  /** A new version of `path` on this replica. A path in conflict is resolved first, so no losing version is lost. */
   write(path: string, c: NewContent): SyncRecord {
     this.needWrite();
+    this.resolveConflicts(new Set([path]));
     const content = c.type === "dir" ? { type: "dir" as const, mtime: c.mtime } : { type: "file" as const, size: c.size, mtime: c.mtime, sha256: c.sha256, ...(c.chunks?.length ? { chunks: c.chunks } : {}), ...(c.exec ? { exec: true } : {}) };
     return this.author({ kind: "put", path, ...content, vector: this.pathVector(path) }, true);
   }
@@ -160,6 +190,7 @@ export class Replica {
   /** Deletes `path` (it must exist in the view). */
   remove(path: string): SyncRecord {
     this.needWrite();
+    this.resolveConflicts(new Set([path]));
     const e = this.view().get(path);
     if (!e) throw new SyncError("not_found", path);
     return this.author({ kind: "delete", path, type: e.type, vector: this.pathVector(path) }, true);
@@ -184,39 +215,82 @@ export class Replica {
   }
 
   /** Records a resolution for every path in conflict (a resolve plus a put per copy). Returns how many. */
-  resolveConflicts(): number {
+  resolveConflicts(only?: Set<string>): number {
     if (!this.canWrite()) return 0;
-    const conflicts = [...this.state().conflicts.values()];
+    const conflicts = [...this.state().conflicts.values()].filter((c) => !only || only.has(c.path));
     for (const c of conflicts) {
       const w = c.winner.content!;
-      const parents = sortRefs(c.heads.filter((h) => h.held).map((h) => ({ replicaId: h.held!.rec.replicaId, epoch: h.held!.rec.epoch, counter: h.held!.rec.counter })));
+      const parents = sortVRefs(c.heads.filter((h) => h.held).map((h) => ({ replicaId: h.held!.rec.replicaId, epoch: h.held!.rec.epoch, counter: h.held!.rec.counter, hash: h.held!.hash })));
       if (parents.length < 2) continue;
       const copies = c.copies.map((x) => ({ path: x.path, of: x.head.origin })).sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
-      this.author({ kind: "resolve", path: c.path, ...contentFields(w), vector: merge(...c.heads.map((h) => h.vector)), parents, winner: c.winner.origin, ...(copies.length ? { copies } : {}) }, false);
+      // the copies first: a cutoff or a close keeps a prefix of an author's records, so a resolve that counts always
+      // comes with the copies it relies on (the fuzz lost a version when a revocation fell between them)
       for (const x of c.copies) {
         const real = this.state().heads.get(x.path)?.some((h) => !h.virtual);
         if (!real) this.author({ kind: "put", path: x.path, ...contentFields(x.head.content!), vector: this.pathVector(x.path) }, true);
       }
+      this.author({ kind: "resolve", path: c.path, ...contentFields(w), vector: merge(...c.heads.map((h) => h.vector)), parents, winner: c.winner.origin, ...(copies.length ? { copies } : {}) }, true);
     }
     return conflicts.length;
   }
 
-  /** Ends this epoch (after a restore or a detected rollback) and starts a new one; `knownMax` is the highest counter of
-   * this actor any peer reported, so nothing it already has is cut off. */
-  rotateEpoch(knownMax = 0): void {
-    const last = Math.max(this.counter - 1, knownMax);
-    if (this.counter <= last) this.counter = last + 1;
-    this.author({ kind: "close", ...(last ? { limit: last } : {}) }, false);
-    this.epoch = new Uint8Array(randomBytes(16));
-    this.highWater = 0;
-    this.counter = 1;
+  private linking = false;
+
+  /** Writes a link (`close`) to every earlier epoch of this replica that no link names yet. */
+  private linkEarlier(): void {
+    const mine = hex(this.key.replicaId);
+    const epochs = new Map<string, Uint8Array>();
+    const linked = new Set<string>();
+    for (const s of this.held()) {
+      const r = s.rec;
+      if (r.kind === "close") linked.add(actorKey({ replicaId: r.subject ?? r.replicaId, epoch: r.subjectEpoch! }));
+      if (hex(r.replicaId) === mine && !equalBytes(r.epoch, this.epoch)) epochs.set(actorKey(r), r.epoch);
+    }
+    this.linking = true;
+    try {
+      for (const [k, epoch] of epochs) {
+        if (linked.has(k)) continue;
+        const limit = this.usablePrefix({ replicaId: this.key.replicaId, epoch });
+        if (!limit) continue; // nothing of it counts here, so nothing written now depends on it
+        this.author({ kind: "close", subjectEpoch: epoch, ...(limit ? { limit } : {}) }, false);
+      }
+    } finally {
+      this.linking = false;
+    }
   }
 
-  /** After a proven clone: close the epoch and continue with a new key. */
-  rekey(key: ReplicaKey, knownMax = 0): void {
-    this.rotateEpoch(knownMax);
+  /** Goes on in a new epoch (a live clone or a restore was noticed). The new epoch's first record links the old one as far
+   * as this replica holds it without a gap - never further: a link past what it holds would hide its own new epoch from
+   * itself until the gap filled (the fuzz lost a version that way). */
+  rotateEpoch(): void {
+    const old = this.actor;
+    const last = this.usablePrefix(old);
+    this.epoch = this.random(16);
+    this.counter = 1;
+    if (!last) return; // nothing of the old epoch counts here: nothing to link
+    this.linking = true;
+    try {
+      this.author({ kind: "close", subjectEpoch: old.epoch, limit: last }, false);
+    } finally {
+      this.linking = false;
+    }
+  }
+
+  /** After a proven clone: go on with a new key; its first record links the old actor (as far as it is held). */
+  rekey(key: ReplicaKey): void {
+    const old = this.actor;
+    const last = this.usablePrefix(old);
     this.retired.set(hex(this.key.replicaId), this.key);
     this.key = key;
+    this.epoch = this.random(16);
+    this.counter = 1;
+    if (!last) return;
+    this.linking = true;
+    try {
+      this.author({ kind: "close", subject: old.replicaId, subjectEpoch: old.epoch, limit: last }, false);
+    } finally {
+      this.linking = false;
+    }
   }
 
   /** Signs what was written since the last flush: batches of contiguous counters of one actor. */
@@ -252,16 +326,61 @@ export class Replica {
     return { meshId: this.meshId, folderId: this.folder.folderId };
   }
 
+  /** Distinct signed leaves per record id, from records and stubs (SPEC 5.3, forks). */
+  private evidence(): Map<string, Set<string>> {
+    const m = new Map<string, Set<string>>();
+    const add = (k: string, leaf: string) => {
+      const set = m.get(k) ?? new Set<string>();
+      set.add(leaf);
+      m.set(k, set);
+    };
+    for (const [k, list] of this.store) for (const s of list) add(k, hex(leafHash(s.bytes)));
+    for (const [k, stubs] of this.stubStore) for (const leaf of stubs.keys()) add(k, leaf);
+    return m;
+  }
+
+  private leavesOf(k: string): Set<string> {
+    const out = new Set<string>();
+    for (const s of this.store.get(k) ?? []) out.add(hex(leafHash(s.bytes)));
+    for (const leaf of this.stubStore.get(k)?.keys() ?? []) out.add(leaf);
+    return out;
+  }
+
   private hold(s: Stored): boolean {
     const k = refKey(s.rec);
     const list = this.store.get(k);
     if (list?.some((x) => equalBytes(x.bytes, s.bytes))) return false;
-    if (list) {
-      list.push(s);
-      this.emit({ type: "equivocation", actor: actorKey(s.rec), counter: s.rec.counter });
-    } else this.store.set(k, [s]);
+    const leaves = this.leavesOf(k);
+    const leaf = hex(leafHash(s.bytes));
+    if (leaves.size && !leaves.has(leaf)) this.emit({ type: "equivocation", actor: actorKey(s.rec), counter: s.rec.counter });
+    if (list) list.push(s);
+    else this.store.set(k, [s]);
     this.cache = undefined;
     return true;
+  }
+
+  /** Takes stubs of records a peer compacted away. Returns how many were new. */
+  receiveStubs(list: readonly Stub[]): number {
+    let fresh = 0;
+    for (const s of list) {
+      const id = verifyStub(s, this.scope());
+      const k = refKey(id);
+      const leaf = hex(s.leaf);
+      const leaves = this.leavesOf(k);
+      if (leaves.has(leaf)) continue;
+      if (leaves.size) this.emit({ type: "equivocation", actor: actorKey(id), counter: id.counter });
+      const m = this.stubStore.get(k) ?? new Map<string, Stub>();
+      m.set(leaf, s);
+      this.stubStore.set(k, m);
+      this.cache = undefined;
+      fresh++;
+    }
+    return fresh;
+  }
+
+  /** The stubs held (of records compacted here or elsewhere). */
+  stubs(): Stub[] {
+    return [...this.stubStore.values()].flatMap((m) => [...m.values()]);
   }
 
   /** Takes a signed batch from a peer. Returns how many records were new. */
@@ -290,13 +409,14 @@ export class Replica {
   /** SPEC 5.2: when an owner cut an actor off, publish the highest counter of it this replica had accepted. */
   private followCutoffs() {
     const st = this.state();
-    if (!st.policy.writers.has(this.principal)) return;
-    for (const [k, limit] of st.policy.cutoffs) {
+    if (!this.canWrite() || !st.policy.revoked.size) return;
+    const actors = new Map<string, SyncRecord>();
+    for (const s of this.held()) if (st.policy.revoked.has(principalOf(this.folder, s.rec.replicaId))) actors.set(actorKey(s.rec), s.rec);
+    for (const [k, r] of actors) {
       const mine = this.acceptedMax.get(k) ?? 0;
-      if (mine <= limit) continue;
-      const s = this.held().find((x) => actorKey(x.rec) === k)!;
-      if (principalOf(this.folder, s.rec.replicaId) === this.principal) continue;
-      this.author({ kind: "cutoff", subject: s.rec.replicaId, subjectEpoch: s.rec.epoch, limit: mine }, false);
+      if (mine <= (st.policy.cutoffs.get(k) ?? 0)) continue;
+      if (principalOf(this.folder, r.replicaId) === this.principal) continue;
+      this.author({ kind: "cutoff", subject: r.replicaId, subjectEpoch: r.epoch, limit: mine }, false);
       this.emit({ type: "cutoff", actor: k, limit: mine });
     }
   }
@@ -323,7 +443,10 @@ export class Replica {
       const k = actorKey(s.rec);
       coverage[k] = Math.max(coverage[k] ?? 0, s.rec.counter);
     }
-    return { coverage, records: [...live].map((s) => ({ bytes: s.bytes, proof: s.proof! })) };
+    // the dropped records leave stubs, so a fork they took part in stays visible
+    const stubs = this.stubs();
+    for (const s of this.held()) if (!live.has(s) && s.proof) stubs.push({ leaf: leafHash(s.bytes), proof: s.proof });
+    return { coverage, records: [...live].map((s) => ({ bytes: s.bytes, proof: s.proof! })), stubs };
   }
 }
 

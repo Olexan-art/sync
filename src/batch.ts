@@ -3,7 +3,7 @@
 // with the header, the signature and its inclusion proof.
 import { createHash, createPrivateKey, createPublicKey, randomBytes, sign as edSign, verify as edVerify, type KeyObject } from "node:crypto";
 import { Reader, SyncFormatError, Writer, equalBytes } from "./enc.js";
-import { inclusionPath, merkleRoot, verifyInclusion } from "./merkle.js";
+import { inclusionPath, merkleRoot, verifyInclusion, verifyLeafHash } from "./merkle.js";
 import { decodeRecord, encodeRecord, type SyncRecord } from "./record.js";
 
 export const ENC = 1;
@@ -156,6 +156,22 @@ export function verifyBatch(b: { headerBytes: Uint8Array; sig: Uint8Array; recor
 /** The proof that lets record `i` of a batch be checked alone after its neighbours are gone. */
 export function proveRecord(b: SignedBatch, i: number): RecordProof {
   return { headerBytes: b.headerBytes, sig: b.sig, leafIndex: i, path: inclusionPath(b.records, i) };
+}
+
+/** What compaction keeps of a dropped record: its Merkle leaf hash and proof. Without the body it still proves that the
+ * author signed exactly this record under its id, so a clone's fork stays visible (SPEC 6). */
+export interface Stub {
+  leaf: Uint8Array;
+  proof: RecordProof;
+}
+
+/** Checks a stub; returns the id it proves and its leaf hash, or throws SyncFormatError. */
+export function verifyStub(s: Stub, o: { meshId: Uint8Array; folderId: Uint8Array }): { replicaId: Uint8Array; epoch: Uint8Array; counter: number; leaf: Uint8Array } {
+  const h = decodeHeader(s.proof.headerBytes);
+  if (!equalBytes(h.meshId, o.meshId) || !equalBytes(h.folderId, o.folderId)) bad("wrong_folder", "a batch of another mesh or folder");
+  if (!sigOk(h, s.proof.headerBytes, s.proof.sig)) bad("bad_signature");
+  if (!verifyLeafHash(s.leaf, s.proof.leafIndex, h.leafCount, s.proof.path, h.root)) bad("bad_proof");
+  return { replicaId: h.replicaId, epoch: h.epoch, counter: h.firstCounter + s.proof.leafIndex, leaf: s.leaf };
 }
 
 /** Checks one record with its proof; returns it decoded, or throws SyncFormatError. */
