@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.3.1 - 2026-11-29
+
+Fixes from a review of the disk layer, each with a test that fails without it.
+
+- **Security: sync's own files were writable from a record.** A writer could send a `put` for `.hromada/key` or
+  `.hromada/folder.json`, and a synced `.hromada-ignore` with `!/.hromada/` took the built-in rule back so the key
+  would be scanned and sent out. Now `.hromada/`, `.hromada-trash/` and `*.hromada.part` are reserved
+  unconditionally: never scanned, never written from a record.
+- A file that becomes ignored is forgotten here instead of being deleted on every other replica; nothing ignored here is
+  written from a record.
+- Writes check that the real path of their folder is inside the synced folder (no junction or link leads out).
+- A folder replacing a file and a file replacing an emptied folder are applied (the old one goes to the trash first);
+  deletes are applied before creations; the trash takes a flat name when a file of an earlier item blocks a folder.
+- A root given with a trailing separator works (the journal's relative paths used to lose a character).
+- Windows: renames retry briefly on EPERM, EBUSY and EACCES (an antivirus or the indexer holding a file); temporary
+  names cannot collide within one millisecond.
+- Chunk lookup by SHA-256 through a map built once per pass, not a walk over every file for every chunk.
+
 ## 0.3.0 - 2026-11-29
 
 Real folders on disk. Still no network: replicas exchange records and chunks through the caller's code (stage 0.4

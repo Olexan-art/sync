@@ -6,12 +6,12 @@ import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { hex } from "../src/enc.js";
 import { RIGHTS } from "../src/record.js";
 import { SyncError } from "../src/replica.js";
 import { SyncFolder, type FolderOptions } from "../src/disk/folder.js";
-import { nodeFs, type DiskFs } from "../src/disk/fs.js";
+import { nodeFs, withRetry, type DiskFs } from "../src/disk/fs.js";
 import { decodeLog } from "../src/disk/log.js";
 import { Ignore } from "../src/disk/ignore.js";
 import { cannotCreate } from "../src/disk/paths.js";
@@ -369,4 +369,87 @@ test("disk: the record log compacts to a snapshot, and the folder opens the same
   assert.equal(hex(again.replica.view().get("often.txt")!.sha256!), before);
   await again.close();
   await b.close();
+});
+
+// ---------- 0.3.1: the review ----------
+
+test("security: a record aimed at .hromada/key (or the trash, or a part file) is refused on every replica", async () => {
+  const { a, b, db } = await pair();
+  const keyBefore = await fsp.readFile(join(db, ".hromada", "key"), "utf8");
+  const evil = Buffer.from("attacker's key");
+  const h = createHash("sha256").update(evil).digest();
+  for (const p of [".hromada/key", ".hromada/folder.json", ".hromada-trash/x.txt", "dir/x.hromada.part"]) {
+    a.replica.write(p, { type: "file", size: evil.length, mtime: 1, sha256: h, chunks: [{ len: evil.length, sha: h }] });
+  }
+  await a.sync();
+  await exchange(a, b);
+  const r = await b.sync();
+  assert.equal(r.skipped.filter((s) => s.reason.includes("keeps for itself")).length, 4);
+  assert.equal(await fsp.readFile(join(db, ".hromada", "key"), "utf8"), keyBefore);
+  await a.close();
+  await b.close();
+});
+
+test("security: a synced .hromada-ignore cannot take back sync's own folders", async () => {
+  const { a, b, da } = await pair();
+  await put(da, ".hromada-ignore", "!/.hromada/\n!/.hromada-trash/\n!*.hromada.part\n");
+  await a.sync();
+  assert.ok(![...a.replica.view().keys()].some((p) => p.startsWith(".hromada/") || p.startsWith(".hromada-trash/")), "the key never leaves");
+  await a.close();
+  await b.close();
+});
+
+test("a file that becomes ignored is forgotten here, not deleted on the other replicas", async () => {
+  const { a, b, da, db } = await pair();
+  await put(da, "debug.log", "kept");
+  await put(da, "app.txt", "x");
+  await cycle(a, b);
+  assert.ok(existsSync(join(db, "debug.log")));
+  await put(da, ".hromada-ignore", "*.log\n");
+  await cycle(a, b);
+  assert.ok(existsSync(join(db, "debug.log")), "still on the other replica");
+  assert.ok(existsSync(join(da, "debug.log")), "and here, unmanaged");
+  await a.close();
+  await b.close();
+});
+
+test("a root given with a trailing separator works, crash recovery included", async () => {
+  const d = await tmp();
+  const a = await SyncFolder.create(d + sep, { meshId });
+  await put(d, "x.txt", "one");
+  await a.sync();
+  await a.close();
+  const again = await SyncFolder.open(d + sep, { meshId });
+  assert.ok(again.replica.view().has("x.txt"));
+  await again.close();
+});
+
+test("a folder replacing a file, and a file replacing an emptied folder, are applied", async () => {
+  const { a, b, da, db } = await pair();
+  await put(da, "thing", "a file");
+  await cycle(a, b);
+  assert.equal(await read(db, "thing"), "a file");
+  // on a: thing becomes a folder with a file in it
+  await fsp.rm(join(da, "thing"));
+  await put(da, "thing/inside.txt", "in");
+  await cycle(a, b);
+  assert.ok((await fsp.lstat(join(db, "thing"))).isDirectory());
+  assert.equal(await read(db, "thing/inside.txt"), "in");
+  // and back: the folder goes, a file of that name comes
+  await fsp.rm(join(da, "thing"), { recursive: true });
+  await put(da, "thing", "a file again");
+  await cycle(a, b);
+  assert.equal(await read(db, "thing"), "a file again");
+  await a.close();
+  await b.close();
+});
+
+test("rename on Windows: a file held for a moment (EBUSY, EPERM) is retried, not failed", async () => {
+  let n = 0;
+  const v = await withRetry(async () => {
+    if (n++ < 2) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return "done";
+  });
+  assert.equal(v, "done");
+  await assert.rejects(withRetry(async () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); }), /gone/);
 });

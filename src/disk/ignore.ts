@@ -1,7 +1,7 @@
 // Ignore rules (PLAN.md 8): built-in ones, the synced `.hromada-ignore` and the machine-only `.hromada/ignore.local`,
 // a gitignore subset - `#` comments, `*`, `?`, `**`, a trailing `/` for folders only, a leading `/` to anchor at the
 // top, `!` to take a pattern back. The last matching rule wins, as in git.
-import { PART_SUFFIX, STATE_DIR, TRASH_DIR } from "./paths.js";
+import { PART_SUFFIX, STATE_DIR, TRASH_DIR, reserved } from "./paths.js";
 
 export const BUILT_IN = [`/${STATE_DIR}/`, `/${TRASH_DIR}/`, `*${PART_SUFFIX}`, ".DS_Store", "Thumbs.db", "desktop.ini"];
 
@@ -52,6 +52,7 @@ export class Ignore {
   }
   /** Whether `path` (or a folder above it) is ignored. */
   ignored(path: string, isDir: boolean): boolean {
+    if (reserved(path)) return true; // sync's own files: no rule (not even a "!" in a synced .hromada-ignore) takes them back
     const segs = path.split("/");
     for (let i = 1; i < segs.length; i++) if (this.match(segs.slice(0, i).join("/"), true)) return true;
     return this.match(path, isDir);

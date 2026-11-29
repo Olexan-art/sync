@@ -3,7 +3,7 @@
 // a file edited at the wrong moment never costs a version. Blocks come from the folder, the trash, or `fetch` (the
 // transport, stage 0.4).
 import { createHash } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import type { Stats } from "node:fs";
 import { cdcCut } from "@hromada/recpack/archive";
 import { fromHex, hex } from "../enc.js";
@@ -15,7 +15,7 @@ import { merge } from "../vector.js";
 import { nodeFs, type DiskFs } from "./fs.js";
 import { Ignore } from "./ignore.js";
 import { appendLog, encodeItem, readLog, type LogItem } from "./log.js";
-import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents } from "./paths.js";
+import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents, reserved } from "./paths.js";
 
 /** Chunk sizes: 16 / 64 / 256 KiB around content-defined cuts (recpack's FastCDC), as hromada's drop. */
 export const CHUNKING = { min: 16 * 1024, avg: 64 * 1024, max: 256 * 1024 };
@@ -280,6 +280,7 @@ export class SyncFolder {
     await this.apply(disk, report);
     await this.writeJson("index.json", Object.fromEntries(this.index));
     await this.writeJson("trash.json", this.trash);
+    this.places = undefined;
     return report;
   }
 
@@ -421,6 +422,10 @@ export class SyncFolder {
     }
     for (const p of deletes) {
       const i = this.index.get(p)!;
+      if (this.ignore.ignored(p, i.type === "dir")) {
+        this.index.delete(p); // now ignored here: unmanaged, never a delete for the others (PLAN.md 8.5)
+        continue;
+      }
       if (view.has(p)) {
         this.replica.remove(p, { basis: this.basisFor(p, i), type: i.type });
         report.recorded.push(p);
@@ -456,10 +461,17 @@ export class SyncFolder {
     const paths = [...new Set([...view.keys(), ...this.index.keys()])];
     const ups = paths.filter((p) => view.has(p)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
     const downs = paths.filter((p) => !view.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
-    for (const p of [...ups, ...downs]) {
+    this.places = undefined;
+    for (const p of [...downs, ...ups]) {
       const v = view.get(p);
       const i = this.index.get(p);
       const d = disk.get(p);
+      // 1: sync's own paths are never written from a record, and what is ignored here is left alone
+      if (reserved(p)) {
+        if (v) report.skipped.push({ path: p, reason: "a name sync keeps for itself (refused)" });
+        continue;
+      }
+      if (this.ignore.ignored(p, (v ?? i)?.type === "dir")) continue;
       if (keyOf(d) !== keyOf(i)) continue; // a local change not recorded (no right to write, or unstable): untouched
       if (keyOf(v) === keyOf(i)) {
         if (v && i) i.vector = toHexRefs(v.vector);
@@ -481,6 +493,12 @@ export class SyncFolder {
       try {
         if (!v) await this.removeLocal(p, i!, d, report);
         else if (v.type === "dir") {
+          if (d?.type === "file") {
+            // a folder won over a file of that name: the file goes to the trash first
+            await this.removeLocal(p, i!, d, report);
+            if (this.index.has(p)) continue;
+          }
+          await this.inside(join(this.root, p, ".."));
           await this.fs.mkdir(join(this.root, p));
           const st = await this.fs.lstat(join(this.root, p));
           this.index.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) });
@@ -492,8 +510,17 @@ export class SyncFolder {
     }
   }
 
+  private rootReal?: string;
+  /** Throws unless `dir` really is inside the folder (no junction or link in its parents leads out). */
+  private async inside(dir: string) {
+    this.rootReal ??= await this.fs.realpath(this.root);
+    const real = await this.fs.realpath(dir);
+    if (real !== this.rootReal && !real.startsWith(this.rootReal + sep)) throw Object.assign(new Error(`${dir} leads outside the folder`), { code: "escapes_folder" });
+  }
+
   private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {
     const abs = join(this.root, p);
+    await this.inside(dirname(abs));
     if (!d) {
       this.index.delete(p);
       return;
@@ -535,7 +562,14 @@ export class SyncFolder {
         break;
       }
     }
-    await this.fs.mkdir(dirname(join(this.root, rel)));
+    try {
+      await this.fs.mkdir(dirname(join(this.root, rel)));
+    } catch {
+      // a file of an earlier trash item stands where a folder is needed (a file that became a folder): a flat name
+      const flat = `${TRASH_DIR}/${day}/${p.split("/").join("__")}~${d.toISOString().slice(11, 23).replace(/[:.]/g, "")}`;
+      await this.fs.mkdir(join(this.root, TRASH_DIR, day));
+      return flat;
+    }
     return rel;
   }
 
@@ -545,6 +579,18 @@ export class SyncFolder {
     const abs = join(this.root, p);
     const dir = dirname(abs);
     await this.fs.mkdir(dir);
+    await this.inside(dir);
+    if (d?.type === "dir") {
+      // a file won over a folder of that name: the folder must be empty by now (its files were removed first)
+      try {
+        await this.fs.rmdir(abs);
+      } catch {
+        report.skipped.push({ path: p, reason: "a folder with files stands where the file goes: left" });
+        return;
+      }
+      this.index.delete(p);
+      d = undefined;
+    }
     const part = join(dir, `.${hex(sha(new TextEncoder().encode(p))).slice(0, 16)}${PART_SUFFIX}`);
     await this.fs.rm(part);
     const want = hex(v.sha256!);
@@ -595,6 +641,7 @@ export class SyncFolder {
       this.trash.push({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
     }
     try {
+      await this.inside(dir);
       await this.fs.rename(part, abs);
     } catch (e) {
       if (trash) {
@@ -623,22 +670,7 @@ export class SyncFolder {
    * pass `local`: asking the network again from there could go round between peers forever. */
   async chunk(want: Uint8Array, len: number, o: { local?: boolean } = {}): Promise<Uint8Array | undefined> {
     const w = hex(want);
-    const places: { file: string; at: number }[] = [];
-    for (const [p, e] of this.index) {
-      let at = 0;
-      for (const [l, s] of e.chunks) {
-        if (s === w) places.push({ file: join(this.root, p), at });
-        at += l;
-      }
-    }
-    for (const t of this.trash) {
-      let at = 0;
-      for (const [l, s] of t.chunks) {
-        if (s === w) places.push({ file: join(this.root, t.trash), at });
-        at += l;
-      }
-    }
-    for (const pl of places) {
+    for (const pl of this.placesOf(w)) {
       try {
         const fh = await this.fs.openRead(pl.file);
         try {
@@ -659,12 +691,29 @@ export class SyncFolder {
 
   /** A chunk this replica holds, by SHA-256 alone - in a file or in the trash; what a peer asking for it gets. */
   async localChunk(want: Uint8Array): Promise<Uint8Array | undefined> {
-    const w = hex(want);
-    for (const e of [...this.index.values(), ...this.trash]) for (const [len, s] of e.chunks) if (s === w) {
-      const b = await this.chunk(want, len, { local: true });
-      if (b) return b;
+    const first = this.placesOf(hex(want))[0];
+    return first ? this.chunk(want, first.len, { local: true }) : undefined;
+  }
+
+  private places?: Map<string, { file: string; at: number; len: number }[]>;
+  /** Where a chunk sits (files of the folder, then the trash), from a map built once and dropped when things move. */
+  private placesOf(w: string): { file: string; at: number; len: number }[] {
+    if (!this.places) {
+      const m = new Map<string, { file: string; at: number; len: number }[]>();
+      const add = (file: string, chunks: [number, string][]) => {
+        let at = 0;
+        for (const [len, s] of chunks) {
+          const list = m.get(s);
+          if (list) list.push({ file, at, len });
+          else m.set(s, [{ file, at, len }]);
+          at += len;
+        }
+      };
+      for (const [p, e] of this.index) add(join(this.root, p), e.chunks);
+      for (const t of this.trash) add(join(this.root, t.trash), t.chunks);
+      this.places = m;
     }
-    return undefined;
+    return this.places.get(w) ?? [];
   }
 
   // ---------- the journal (PLAN.md 8.3) ----------
@@ -735,6 +784,7 @@ export class SyncFolder {
       } else keep.push(t);
     }
     this.trash = keep;
+    this.places = undefined;
     await this.writeJson("trash.json", this.trash);
     return gone;
   }
@@ -745,7 +795,7 @@ export class SyncFolder {
   }
 }
 
-const relOf = (root: string, abs: string) => abs.slice(root.length + 1).split("\\").join("/");
+const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
 
 /** One process per folder: a lock file with the holder's pid; a stale one (its process is gone) is taken over. */
 async function lock(fs: DiskFs, root: string) {

@@ -29,10 +29,25 @@ export interface DiskFs {
   createExclusive(p: string, data: Uint8Array): Promise<boolean>;
 }
 
+/** Windows: an antivirus or the indexer holds a file for a moment and rename fails with EPERM, EBUSY or EACCES; a few
+ * short tries get through. */
+export async function withRetry<T>(fn: () => Promise<T>, tries = 6): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      if (i + 1 >= tries || !(code === "EPERM" || code === "EBUSY" || code === "EACCES")) throw e;
+      await new Promise((r) => setTimeout(r, 10 * 2 ** i));
+    }
+  }
+}
+let tmpCount = 0;
+
 export const nodeFs: DiskFs = {
   readFile: (p) => fsp.readFile(p),
   async writeDurable(p, data) {
-    const tmp = `${p}.tmp-${process.pid}-${Date.now()}`;
+    const tmp = `${p}.tmp-${process.pid}-${Date.now()}-${tmpCount++}`;
     const fh = await fsp.open(tmp, "w");
     try {
       await fh.writeFile(data);
@@ -40,7 +55,7 @@ export const nodeFs: DiskFs = {
     } finally {
       await fh.close();
     }
-    await fsp.rename(tmp, p);
+    await withRetry(() => fsp.rename(tmp, p));
     await nodeFs.syncDir(dirname(p));
   },
   async appendDurable(p, data) {
@@ -58,7 +73,7 @@ export const nodeFs: DiskFs = {
   },
   readdir: (p) => fsp.readdir(p, { withFileTypes: true }),
   lstat: (p) => fsp.lstat(p),
-  rename: (a, b) => fsp.rename(a, b),
+  rename: (a, b) => withRetry(() => fsp.rename(a, b)),
   rm: (p) => fsp.rm(p, { force: true }),
   rmdir: (p) => fsp.rmdir(p),
   realpath: (p) => fsp.realpath(p),
