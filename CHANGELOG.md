@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2 - 2026-11-29
+
+- **Security: the reserved paths of 0.3.1 could be reached by another spelling.** On case-insensitive disks (NTFS,
+  APFS) a record for `.HROMADA/key` opened `.hromada/key`; on NTFS with short names, `HROMAD~1/key` did too. Reserved
+  names are now compared without case, and before every write the real path (realpath, which gives the long name of an
+  8.3 alias) is checked not to lead into sync's own folders. Tests for both, the 8.3 one with real bytes so that only
+  the guard can stop it.
+
 ## 0.3.1 - 2026-11-29
 
 Fixes from a review of the disk layer, each with a test that fails without it.

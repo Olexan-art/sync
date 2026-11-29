@@ -23,7 +23,8 @@ states the model the engine and the disk layer already enforce, and their limits
 - **Sync's own files are out of reach of records.** `.hromada/` (the replica key, the marker, the log),
   `.hromada-trash/` and `*.hromada.part` are never scanned and never written from a record, whatever any ignore rule
   says - a synced `.hromada-ignore` with `!/.hromada/` changes nothing, and a writer's record aimed at
-  `.hromada/key` is refused on every replica.
+  `.hromada/key` is refused on every replica, under any spelling: other letter case (NTFS, APFS) or a Windows 8.3
+  short name (`HROMAD~1`), since the real path of every write is checked too.
 - **No write leaves the folder.** Before a file is written, renamed or moved to the trash, the real path of its folder
   is checked to be inside the synced folder: a junction or link planted in a parent cannot redirect it. Links found by
   the scan are not followed.

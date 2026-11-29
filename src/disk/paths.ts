@@ -15,7 +15,8 @@ const WIN_BAD_CHARS = /[<>:"\\|?*\x00-\x1f]/;
 /** Paths sync keeps for itself: never scanned, never written from a record, whatever any ignore rule says. A record
  * naming one (a hostile writer aiming at .hromada/key) is refused on every replica. */
 export function reserved(path: string): boolean {
-  const segs = path.split("/");
+  // case-insensitive: on NTFS and APFS ".HROMADA/key" opens .hromada/key
+  const segs = path.toLowerCase().split("/");
   return segs[0] === STATE_DIR || segs[0] === TRASH_DIR || segs.some((s) => s.endsWith(PART_SUFFIX));
 }
 

@@ -516,6 +516,8 @@ export class SyncFolder {
     this.rootReal ??= await this.fs.realpath(this.root);
     const real = await this.fs.realpath(dir);
     if (real !== this.rootReal && !real.startsWith(this.rootReal + sep)) throw Object.assign(new Error(`${dir} leads outside the folder`), { code: "escapes_folder" });
+    // nor into sync's own folders by another name: realpath gives the long name of a Windows 8.3 alias (HROMAD~1)
+    if (real !== this.rootReal && reserved(relative(this.rootReal, real).split(sep).join("/"))) throw Object.assign(new Error(`${dir} is one of sync's own folders`), { code: "reserved" });
   }
 
   private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {

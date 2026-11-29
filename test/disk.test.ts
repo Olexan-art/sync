@@ -378,13 +378,14 @@ test("security: a record aimed at .hromada/key (or the trash, or a part file) is
   const keyBefore = await fsp.readFile(join(db, ".hromada", "key"), "utf8");
   const evil = Buffer.from("attacker's key");
   const h = createHash("sha256").update(evil).digest();
-  for (const p of [".hromada/key", ".hromada/folder.json", ".hromada-trash/x.txt", "dir/x.hromada.part"]) {
+  const aliases = [".HROMADA/key", ".Hromada/folder.json", ".HROMADA-TRASH/x.txt", "dir/X.HROMADA.PART"];
+  for (const p of [".hromada/key", ".hromada/folder.json", ".hromada-trash/x.txt", "dir/x.hromada.part", ...aliases]) {
     a.replica.write(p, { type: "file", size: evil.length, mtime: 1, sha256: h, chunks: [{ len: evil.length, sha: h }] });
   }
   await a.sync();
   await exchange(a, b);
   const r = await b.sync();
-  assert.equal(r.skipped.filter((s) => s.reason.includes("keeps for itself")).length, 4);
+  assert.equal(r.skipped.filter((s) => s.reason.includes("keeps for itself")).length, 8);
   assert.equal(await fsp.readFile(join(db, ".hromada", "key"), "utf8"), keyBefore);
   await a.close();
   await b.close();
@@ -392,9 +393,9 @@ test("security: a record aimed at .hromada/key (or the trash, or a part file) is
 
 test("security: a synced .hromada-ignore cannot take back sync's own folders", async () => {
   const { a, b, da } = await pair();
-  await put(da, ".hromada-ignore", "!/.hromada/\n!/.hromada-trash/\n!*.hromada.part\n");
+  await put(da, ".hromada-ignore", "!/.hromada/\n!/.HROMADA/\n!/.hromada-trash/\n!*.hromada.part\n!*.HROMADA.PART\n");
   await a.sync();
-  assert.ok(![...a.replica.view().keys()].some((p) => p.startsWith(".hromada/") || p.startsWith(".hromada-trash/")), "the key never leaves");
+  assert.ok(![...a.replica.view().keys()].some((p) => p.toLowerCase().startsWith(".hromada/") || p.toLowerCase().startsWith(".hromada-trash/")), "the key never leaves");
   await a.close();
   await b.close();
 });
@@ -452,4 +453,22 @@ test("rename on Windows: a file held for a moment (EBUSY, EPERM) is retried, not
   });
   assert.equal(v, "done");
   await assert.rejects(withRetry(async () => { throw Object.assign(new Error("gone"), { code: "ENOENT" }); }), /gone/);
+});
+
+test("security: a Windows 8.3 alias of .hromada (HROMAD~1) cannot be written through", async () => {
+  const { a, b, da, db } = await pair();
+  if (!existsSync(join(db, "HROMAD~1"))) return; // no short names on this volume (or not Windows)
+  const keyBefore = await fsp.readFile(join(db, ".hromada", "key"), "utf8");
+  const evil = Buffer.from("attacker");
+  const h = createHash("sha256").update(evil).digest();
+  await put(da, "innocent.txt", evil); // the bytes exist, so only the guard can stop the write
+  await a.sync();
+  a.replica.write("HROMAD~1/key", { type: "file", size: evil.length, mtime: 1, sha256: h, chunks: [{ len: evil.length, sha: h }] });
+  await a.sync();
+  await exchange(a, b);
+  const r = await b.sync();
+  assert.equal(await fsp.readFile(join(db, ".hromada", "key"), "utf8"), keyBefore);
+  assert.ok(r.skipped.some((s) => s.path === "HROMAD~1/key" && s.reason.startsWith("reserved")), JSON.stringify(r.skipped));
+  await a.close();
+  await b.close();
 });
