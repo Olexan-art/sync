@@ -37,7 +37,7 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## How it was tested
 
-- 83 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 87 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -50,13 +50,13 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
   hello, a revoked replica - each security test checked to fail when its guard is removed.
 
 ```sh
-npm ci && npm run build && npm test             # 83 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 87 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
 ## Examples you can run
 
-[examples/](examples/): six whole programs of about 30 lines, run by the tests on every change.
+[examples/](examples/): seven whole programs of about 30 lines, run by the tests on every change.
 
 | File | What it shows |
 |---|---|
@@ -66,6 +66,7 @@ FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 | [04-restore-from-backup.mjs](examples/04-restore-from-backup.mjs) | A machine restored from an old backup edits offline: no version is overwritten |
 | [05-two-real-folders.mjs](examples/05-two-real-folders.mjs) | Two real folders: files and folders arrive, an edit on both keeps both, a delete goes to the trash |
 | [06-over-the-mesh.mjs](examples/06-over-the-mesh.mjs) | Two members of a hromada mesh: a file and its edit travel over the encrypted connections |
+| [07-jsonld-site-sync.mjs](examples/07-jsonld-site-sync.mjs) | All three libraries: crawl a site's JSON-LD from its sitemap (WordPress, Shopify, anything), pack it with recpack, keep it on a second machine; day 2 only a small diff travels and a lost price is reported |
 
 ```js
 import { Replica, replicaKey, RIGHTS } from "@hromada/sync";

@@ -258,18 +258,28 @@ other call checks that binding. The first hello from a device also makes the ans
 hello of its own (the caller binds the answerer only when it reads the answer, which may come after the pull starts):
 whichever side looked first, the two meet.
 
-**Index** (`pvm-sync-index`, `{folder, have}` -> `{items, more}`). `have` maps an actor (`actorKey`) to the highest
+**Index** (`pvm-sync-index`, `{folder, have, digest, full}` -> `{items, more, check}`). `have` maps an actor (`actorKey`) to the highest
 counter the caller holds without a gap (records and stubs). The answer is the records and stubs past those counters,
 each one log frame (records with their proofs), records in counter order so they count as they arrive (5.0); a page
-holds at most 4 MiB of frames and `more` says another page follows. Served only to a device bound to a replica that
-may read: an owner, or a principal whose current `acl` heads all give read, write or owner. Records are signed by
+holds at most 4 MiB of frames and `more` says another page follows.
+
+Counters alone cannot show a clone's branch (5.0, forks) below what the caller holds, so the index also compares
+**actor digests**: SHA-256 of `"hromada-sync/1 actor digest" 0x00` and then, for every counter 1..n, `"<counter>:"`, the
+sorted hex leaf hashes held at that counter (records and stubs, every branch) joined by `,`, and `";"`. `digest` maps an
+actor to the caller's digest over its `have` range. Where the server holds the actor as far, it compares its digest over
+the same range and, if they differ, sends every record and stub of that actor; where it holds less (n' < n), `check`
+gives `{n: n', d}`, its digest over 1..n', and a caller whose own digest there differs asks again with the actor in
+`full` (every record and stub of it). A peer that sends neither field gets the plain cursor behaviour. Served only to a device bound to a replica that
+may read: an owner, or a principal whose current `acl` heads all give read, write or owner and carry no `until` that
+has passed by the server's clock (an expired guest is refused before any owner records the revocation). Records are signed by
 their authors, so any replica serves everything it holds: a third machine forwards without being trusted.
 
 **Chunk** (`pvm-sync-chunk`, `{folder, sha}` -> `{data}`, `data` null when absent). The content of one chunk by its
 SHA-256, under the same rule as the index. The receiver checks the hash before it uses the bytes.
 
 **Poke** (`pvm-sync-poke`, `{folder}` -> `{}`). "I recorded something": the callee pulls from the caller and applies.
-Ignored from a device without a binding.
+Ignored from a device that may not read. A replica that pulls something new applies it and pokes its other peers, so a
+change travels on to members its author never meets; it ends, since a pull that brings nothing pokes no one.
 
 A link pulls from every member it has not met yet when the member list changes (hromada 5.6 `mesh.onMembers`, or by
 polling on older versions; a member not met yet is tried again after 0.5 s, then twice as long each time, up to the poll interval), and on

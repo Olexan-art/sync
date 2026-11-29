@@ -1,7 +1,7 @@
 # sync examples
 
 Each `.mjs` file is a whole program of about 30 lines. Every "machine" runs in one process and "meeting" means
-handing over signed records (01-04 in memory, 05 on two real folders, 06 over a real hromada mesh). Run one from the repository (after `npm ci && npm run build`):
+handing over signed records (01-04 in memory, 05 on two real folders, 06 over a real hromada mesh, 07 all three libraries with a crawler). Run one from the repository (after `npm ci && npm run build`):
 
 ```sh
 node examples/01-conflict-two-laptops.mjs
@@ -15,6 +15,7 @@ node examples/01-conflict-two-laptops.mjs
 | [04-restore-from-backup.mjs](04-restore-from-backup.mjs) | A machine restored from an old backup edits offline: no version is overwritten |
 | [05-two-real-folders.mjs](05-two-real-folders.mjs) | Two real folders: files and folders arrive, an edit on both keeps both, a delete goes to the trash |
 | [06-over-the-mesh.mjs](06-over-the-mesh.mjs) | Two members of a hromada mesh: a file and its edit travel over the encrypted connections |
+| [07-jsonld-site-sync.mjs](07-jsonld-site-sync.mjs) | Crawl a site's JSON-LD from its sitemap, pack it with recpack, keep it on a second machine; day 2 only a small diff travels and a lost price is reported. With no argument it runs a local demo shop of 500 pages; `node examples/07-jsonld-site-sync.mjs https://your.site/sitemap.xml --limit 500` reads a live site (4 requests at a time). The demo shop's pages repeat a lot, so its ratio is higher than most live sites'. |
 
 The examples are run by the test suite on every change (`test/examples.test.ts`), so they keep working.
 

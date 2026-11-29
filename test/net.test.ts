@@ -5,11 +5,12 @@ import { test } from "node:test";
 import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { sign as edSign } from "node:crypto";
+import { createHash, sign as edSign } from "node:crypto";
 import { join } from "node:path";
 import { createMesh, joinMesh, type Mesh } from "hromada/mesh";
 import { RIGHTS } from "../src/record.js";
 import { SyncFolder } from "../src/disk/folder.js";
+import { Replica } from "../src/replica.js";
 import { linkFolder, type SyncLink } from "../src/net/transport.js";
 
 const tmp = () => fsp.mkdtemp(join(tmpdir(), "hsync-net-"));
@@ -208,4 +209,110 @@ test("net: the link listens to mesh.onMembers (hromada 5.6), pulls from a member
   link.stop();
   assert.equal(listener, undefined, "unsubscribed on stop");
   await folder.close();
+});
+
+// ---------- 0.4.2 ----------
+
+/** An in-process stand-in for a mesh where the test decides who sees whom (bodies go through JSON, as on the wire). */
+function fakeHub() {
+  const nodes = new Map<string, { sees: Set<string>; handlers: Map<string, (m: { dev: string }, b: unknown) => unknown> }>();
+  const mesh = (dev: string) => {
+    const node = { sees: new Set<string>(), handlers: new Map<string, (m: { dev: string }, b: unknown) => unknown>() };
+    nodes.set(dev, node);
+    return {
+      id: "fake-mesh",
+      dev,
+      members: () => [...node.sees].map((d) => ({ dev: d })),
+      serve: (method: string, _check: unknown, fn: (m: { dev: string }, b: unknown) => unknown) => void node.handlers.set(method, fn),
+      call: async (target: string, method: string, body?: unknown) => {
+        const there = nodes.get(target);
+        if (!node.sees.has(target) || !there?.sees.has(dev)) throw new Error("gone");
+        const fn = there.handlers.get(method);
+        if (!fn) throw new Error("no_method");
+        return JSON.parse(JSON.stringify(await fn({ dev }, JSON.parse(JSON.stringify(body ?? null)))));
+      },
+    };
+  };
+  const link = (a: string, b: string) => {
+    nodes.get(a)!.sees.add(b);
+    nodes.get(b)!.sees.add(a);
+  };
+  return { mesh, link };
+}
+
+test("net 0.4.2: a change travels on through a replica to one its author never meets", async () => {
+  const hub = fakeHub();
+  const meshId = new TextEncoder().encode("fake-mesh");
+  const [da, db, dc] = await Promise.all([tmp(), tmp(), tmp()]);
+  const a = await SyncFolder.create(da, { meshId });
+  const join2 = (d: string) => SyncFolder.join(d, { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner });
+  const b = await join2(db);
+  const c = await join2(dc);
+  for (const f of [b, c]) a.replica.grant(f.replica.principal, RIGHTS.read | RIGHTS.write);
+  await a.persist();
+  const [ma, mb, mc] = [hub.mesh("A"), hub.mesh("B"), hub.mesh("C")];
+  hub.link("A", "B");
+  hub.link("B", "C"); // A and C never see each other
+  const links = [linkFolder(a, ma, { pollMs: 3_600_000 }), linkFolder(b, mb, { pollMs: 3_600_000 }), linkFolder(c, mc, { pollMs: 3_600_000 })];
+  try {
+    // everyone met everyone it sees, and the retries after the first failed hellos are over: from here only a poke moves data
+    await until("the first meetings", async () => links[0]!.peers().length === 1 && links[1]!.peers().length === 2 && links[2]!.peers().length === 1);
+    await new Promise((r) => setTimeout(r, 4000));
+    await fsp.writeFile(join(da, "news.txt"), "from A, through B");
+    await links[0]!.syncNow(); // records it and pokes B; B pulls, applies and pokes C; C pulls and applies
+    await until("C has news.txt", async () => (await read(dc, "news.txt")) === "from A, through B", 10_000);
+  } finally {
+    for (const l of links) l.stop();
+    for (const f of [a, b, c]) await f.close();
+  }
+});
+
+test("net 0.4.2: a guest whose until has passed is served nothing new, before any owner revokes it", async (t) => {
+  const w = await world(["owner", "guest"]);
+  t.after(w.done);
+  const [a, b] = w.folders;
+  const [da, db] = w.dirs;
+  a!.replica.grant(b!.replica.principal, RIGHTS.read, Date.now() + 2500);
+  await a!.persist();
+  w.links.push(linkFolder(a!, w.meshes[0]!, { pollMs: 100 }), linkFolder(b!, w.meshes[1]!, { pollMs: 100 }));
+  await fsp.writeFile(join(da!, "while.txt"), "while the grant lasts");
+  await w.links[0]!.syncNow();
+  await until("the guest has while.txt", async () => (await read(db!, "while.txt")) === "while the grant lasts");
+  await new Promise((r) => setTimeout(r, 2600));
+  await fsp.writeFile(join(da!, "after.txt"), "after it ended");
+  await w.links[0]!.syncNow();
+  for (let i = 0; i < 3; i++) await w.links[1]!.syncNow();
+  assert.ok(!existsSync(join(db!, "after.txt")), "an expired guest gets nothing new");
+});
+
+test("net 0.4.2: both branches of a cloned replica reach a peer, even below the counters it already holds", async (t) => {
+  const w = await world(["a", "holder", "b"]);
+  t.after(w.done);
+  const [a, c, b] = w.folders;
+  const [da] = w.dirs;
+  for (const f of [c, b]) a!.replica.grant(f!.replica.principal, RIGHTS.read | RIGHTS.write);
+  await fsp.writeFile(join(da!, "base.txt"), "before the clone");
+  await a!.sync();
+  await a!.persist();
+  // a live clone (a VM snapshot resumed twice): the same key, epoch and counter, then each writes its own record
+  const twin = new Replica({ meshId: a!.replica.meshId, folderId: a!.replica.folder.folderId, owner: a!.replica.folder.owner, key: a!.replica.identity.key, epoch: a!.replica.identity.epoch, counter: a!.replica.identity.counter });
+  twin.receiveRecords(a!.replica.records());
+  const bytes = Buffer.from("from the clone");
+  const h = createHash("sha256").update(bytes).digest();
+  twin.write("clone.txt", { type: "file", size: bytes.length, mtime: 1, sha256: h, chunks: [{ len: bytes.length, sha: h }] });
+  twin.flush();
+  await fsp.writeFile(join(da!, "original.txt"), "from the original");
+  await a!.sync();
+  await a!.persist();
+  // the holder keeps the twin's branch (it met the clone); b will meet the original and the holder
+  await c!.receive(twin.records(), twin.stubs());
+  await c!.persist();
+  const twinOnly = twin.records().filter((x) => !a!.replica.records().some((y) => Buffer.from(y.bytes).equals(Buffer.from(x.bytes))));
+  assert.ok(twinOnly.length > 0, "the twin wrote a record of its own");
+  w.links.push(linkFolder(a!, w.meshes[0]!, { pollMs: 100 }), linkFolder(c!, w.meshes[1]!, { pollMs: 100 }), linkFolder(b!, w.meshes[2]!, { pollMs: 100 }));
+  const holds = (x: { bytes: Uint8Array }) => b!.replica.records().some((y) => Buffer.from(y.bytes).equals(Buffer.from(x.bytes)));
+  await until("b holds both branches", async () => {
+    await w.links[2]!.syncNow();
+    return twinOnly.every(holds) && a!.replica.records().every(holds);
+  }, 15_000);
 });

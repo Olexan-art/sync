@@ -113,7 +113,11 @@ export class SyncLink {
       for (const d of members) this.known.add(d);
       let unmet = false;
       for (const d of fresh) {
-        const ok = await this.seq(() => this.pullFrom(d).then(() => this.bound.has(d), () => false));
+        const ok = await this.seq(async () => {
+          const n = await this.pullFrom(d).catch(() => -1);
+          if (n > 0) await this.afterPull(d, n);
+          return n >= 0 && this.bound.has(d);
+        });
         // no replica of the folder there yet (its link not started), or the pull failed: not met, try again
         if (!ok) {
           this.known.delete(d);
@@ -154,8 +158,16 @@ export class SyncLink {
     });
   }
 
-  private async pokeAll() {
-    for (const { dev } of this.peers()) await this.mesh.call(dev, "pvm-sync-poke", { folder: this.folderHex }, { timeoutMs: this.o.timeoutMs ?? 30_000 }).catch(() => {});
+  /** Something new came from `from`: apply it, and tell the other peers, so a change travels on through this replica
+   * to members its author never meets. It ends: a peer that pulls nothing new pokes no one. */
+  private async afterPull(from: string, n: number) {
+    if (n <= 0 || this.stopped) return;
+    await this.folder.sync().catch((e) => this.o.onError?.(e));
+    await this.pokeAll(from);
+  }
+
+  private async pokeAll(except?: string) {
+    for (const { dev } of this.peers()) if (dev !== except) await this.mesh.call(dev, "pvm-sync-poke", { folder: this.folderHex }, { timeoutMs: this.o.timeoutMs ?? 30_000 }).catch(() => {});
   }
 
   // ---------- the calling side ----------
@@ -180,8 +192,12 @@ export class SyncLink {
   async pullFrom(dev: string, helloAgain = false): Promise<number> {
     if (!(await this.hello(dev, helloAgain))) return 0;
     let total = 0;
+    const full = new Set<string>(); // actors where the two hold different branches (a clone): everything is asked for
     for (let page = 0; page < 10_000; page++) {
-      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have: this.folder.replica.coverage() }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
+      const have = this.folder.replica.coverage();
+      for (const a of full) delete have[a];
+      const digest = this.folder.replica.digests(have);
+      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have, digest, full: [...full] }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
       if (!isObj(r) || !Array.isArray(r.items)) throw new SyncError("bad_answer", "pvm-sync-index");
       const items: LogItem[] = [];
       for (const x of r.items) if (typeof x === "string") items.push(...decodeLog(unb64(x)).items);
@@ -189,6 +205,17 @@ export class SyncLink {
       const stubs = items.filter((x): x is Extract<LogItem, { kind: "stub" }> => x.kind === "stub").map((x) => x.stub);
       const n = await this.folder.receive(recs, stubs);
       total += n;
+      // the peer holds less of an actor than this replica: it sent its digest over what it holds, to compare here
+      let forked = false;
+      if (isObj(r.check)) {
+        const theirs = Object.entries(r.check as Record<string, unknown>).filter((e): e is [string, { n: number; d: string }] => isObj(e[1]) && Number.isSafeInteger(e[1].n) && typeof e[1].d === "string");
+        const mine = this.folder.replica.digests(Object.fromEntries(theirs.map(([a, c]) => [a, c.n])));
+        for (const [a, c] of theirs) if (!full.has(a) && mine[a] !== c.d) {
+          full.add(a);
+          forked = true;
+        }
+      }
+      if (forked) continue;
       if (!r.more || n === 0) break;
     }
     return total;
@@ -213,8 +240,7 @@ export class SyncLink {
   allowed(dev: string): boolean {
     const replica = this.bound.get(dev);
     if (!replica) return false;
-    const p = this.folder.replica.state().policy;
-    return p.readers.has(replica) || p.owners.has(replica);
+    return this.folder.replica.mayRead(replica);
   }
 
   answerHello(dev: string, body: Record<string, unknown>): unknown {
@@ -224,7 +250,7 @@ export class SyncLink {
     this.bound.set(dev, body.replica as string);
     // a replica of this folder just proved itself: take what it has too (it may have come up after this link looked)
     // with a hello of its own first: the caller binds this device only when it reads the answer, which may come later
-    if (first && !this.stopped) void this.seq(() => this.pullFrom(dev, true).catch(() => undefined));
+    if (first && !this.stopped && this.allowed(dev)) void this.seq(async () => this.afterPull(dev, await this.pullFrom(dev, true).catch(() => 0)));
     const me = hex(this.folder.replica.replicaId);
     const sig = edSign(null, helloMessage(this.mesh.id, this.folderHex, me, this.mesh.dev), this.folder.replica.identity.key.priv);
     return { replica: me, sig: b64(sig) };
@@ -233,7 +259,24 @@ export class SyncLink {
   async answerIndex(dev: string, body: Record<string, unknown>): Promise<unknown> {
     if (!this.allowed(dev)) throw new SyncError("not_allowed", "this replica may not read the folder");
     await this.folder.persist();
-    const have = isObj(body.have) ? (body.have as Record<string, unknown>) : {};
+    const have = { ...(isObj(body.have) ? (body.have as Record<string, unknown>) : {}) };
+    const replica = this.folder.replica;
+    const mine = replica.coverage();
+    // SPEC 6: counters alone cannot show a clone's branch the caller lacks below its cursor. Where this replica holds as
+    // far as the caller, it compares digests over the caller's range and sends the whole actor if they differ; where it
+    // holds less, it answers its own digest so the caller compares (and asks for the actor in full)
+    const ranges = Object.fromEntries(Object.entries(have).filter((e): e is [string, number] => Number.isSafeInteger(e[1]) && (e[1] as number) > 0));
+    const level = Object.fromEntries(Object.entries(ranges).map(([a, n]) => [a, Math.min(n, mine[a] ?? 0)]));
+    const ours = replica.digests(level);
+    const claimed = isObj(body.digest) ? (body.digest as Record<string, unknown>) : {};
+    const check: Record<string, { n: number; d: string }> = {};
+    for (const [a, n] of Object.entries(ranges)) {
+      if (!ours[a]) continue;
+      if (level[a] === n) {
+        if (typeof claimed[a] === "string" && claimed[a] !== ours[a]) delete have[a];
+      } else check[a] = { n: level[a]!, d: ours[a]! };
+    }
+    if (Array.isArray(body.full)) for (const a of body.full) if (typeof a === "string") delete have[a];
     const past = (k: string, counter: number) => counter > (typeof have[k] === "number" ? (have[k] as number) : 0);
     const items: string[] = [];
     let bytes = 0;
@@ -263,7 +306,7 @@ export class SyncLink {
         if (!past(actorKey(h), h.firstCounter + s.proof.leafIndex)) continue;
         if (!push({ kind: "stub", stub: s })) break;
       }
-    return { items, more };
+    return { items, more, check };
   }
 
   async answerChunk(dev: string, body: Record<string, unknown>): Promise<unknown> {
@@ -274,10 +317,7 @@ export class SyncLink {
   }
 
   answerPoke(dev: string): unknown {
-    if (this.bound.has(dev)) void this.seq(async () => {
-      await this.pullFrom(dev).catch(() => undefined);
-      await this.folder.sync().catch((e) => this.o.onError?.(e));
-    });
+    if (this.allowed(dev)) void this.seq(async () => this.afterPull(dev, await this.pullFrom(dev).catch(() => 0)));
     return {};
   }
 }

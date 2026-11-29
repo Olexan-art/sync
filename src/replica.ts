@@ -130,6 +130,45 @@ export class Replica {
     return this.state().usable.get(actorKey(actor)) ?? 0;
   }
 
+  /** A digest of every signed leaf this replica holds of each actor at counters 1..n (records and stubs, both branches
+   * of a fork): two replicas whose digests over the same range differ hold different branches there (SPEC 6). */
+  digests(ranges: Record<string, number>): Record<string, string> {
+    const want = new Map(Object.entries(ranges).filter(([, n]) => Number.isSafeInteger(n) && n > 0));
+    const byActor = new Map<string, Map<number, Set<string>>>();
+    const add = (k: string, leaf: string) => {
+      const i = k.lastIndexOf(":");
+      const a = k.slice(0, i);
+      const n = Number(k.slice(i + 1));
+      if (!(n <= (want.get(a) ?? 0))) return;
+      const m = byActor.get(a) ?? new Map<number, Set<string>>();
+      const set = m.get(n) ?? new Set<string>();
+      set.add(leaf);
+      m.set(n, set);
+      byActor.set(a, m);
+    };
+    for (const [k, list] of this.store) for (const s of list) add(k, leafOf(s));
+    for (const [k, stubs] of this.stubStore) for (const leaf of stubs.keys()) add(k, leaf);
+    const out: Record<string, string> = {};
+    for (const [a, upTo] of want) {
+      const h = createHash("sha256").update("hromada-sync/1 actor digest\0");
+      const m = byActor.get(a);
+      for (let n = 1; n <= upTo; n++) h.update(`${n}:${[...(m?.get(n) ?? [])].sort().join(",")};`);
+      out[a] = h.digest("hex");
+    }
+    return out;
+  }
+
+  /** May `principal` read the folder at `now`? Owners always; others while every current acl of theirs gives read,
+   * write or owner and none has an `until` that has passed (an expired guest is refused before an owner revokes it). */
+  mayRead(principal: string, now = Date.now()): boolean {
+    const p = this.state().policy;
+    if (p.owners.has(principal)) return true;
+    if (!p.readers.has(principal)) return false;
+    const hs = [...this.state().accepted].filter((h) => h.rec.kind === "acl" && hex(h.rec.subject!) === principal);
+    const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
+    return !heads.some((x) => x.rec.until && x.rec.until <= now);
+  }
+
   /** How far this replica holds every actor it knows without a gap: what to ask a peer for after (the cursor). */
   coverage(): Record<string, number> {
     const counters = new Map<string, Set<number>>();

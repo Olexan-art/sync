@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.2 - 2026-11-30
+
+Fixes from a review of the transport, each with a test that fails without it, and an example of all three libraries.
+
+- **A clone's branch reached no one who already held the counters.** The index asked by counter alone, so a peer that
+  held the original's records up to n never got the clone's records at the same counters. The index now compares actor
+  digests over the same range (SPEC 6) and sends the whole actor where they differ.
+- **A guest past its `until` was still served** until an owner recorded the revocation. Reading now also checks
+  `until` by the serving replica's clock (`Replica.mayRead`).
+- **A change did not travel on.** A replica that pulled something new kept it; now it applies it and pokes its other
+  peers, so a change reaches members its author never meets. A poke, and the pull after a first hello, are acted on
+  only for a replica that may read.
+- Example 07: crawl the JSON-LD of a site from its sitemap (a local demo shop, or any live site), see which blocks
+  repeat, pack the catalogue with recpack, keep it in step on a second machine over a hromada mesh; on day 2 only a
+  small diff travels and the second machine reports a page that lost its price.
+- Published from GitHub Actions with provenance (trusted publishing).
+
 ## 0.4.1 - 2026-11-29
 
 - Published on npm as `@hromada/sync` (`npm install @hromada/sync`). The code is that of 0.4.0. Still a pre-1.0
