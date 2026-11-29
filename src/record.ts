@@ -51,6 +51,12 @@ export interface SyncRecord {
 export const RIGHTS = { read: 1, write: 2, relay: 4, owner: 8 } as const;
 export const MAX_CHUNK = 256 * 1024;
 export const MAX_PATH_BYTES = 4096;
+/** The largest time a record may carry (ms since 1970): the last moment a JavaScript Date can show. */
+export const MAX_TIME = 8_640_000_000_000_000;
+/** The largest encoded record taken from anyone (a file of tens of GiB fits: its chunk list is ~36 bytes a chunk). */
+export const MAX_RECORD_BYTES = 16 * 1024 * 1024;
+/** Upper bounds per list field. */
+export const MAX_ITEMS = { chunks: 1 << 20, vector: 1 << 16, parents: 4096, copies: 4096 } as const;
 
 const T = { kind: 1, replicaId: 2, epoch: 3, counter: 4, path: 5, type: 6, size: 7, mtime: 8, flags: 9, sha256: 10, chunks: 11, vector: 12, parents: 13, winner: 14, copies: 15, subject: 16, rights: 17, until: 18, limit: 19, subjectEpoch: 20 } as const;
 type Field = keyof typeof T;
@@ -60,7 +66,7 @@ const ALLOWED: Record<Kind, Field[]> = {
   put: [...BASE, "path", "type", "size", "mtime", "flags", "sha256", "chunks", "vector"],
   delete: [...BASE, "path", "type", "vector"],
   resolve: [...BASE, "path", "type", "size", "mtime", "flags", "sha256", "chunks", "vector", "parents", "winner", "copies"],
-  prune: [...BASE, "path", "vector"],
+  prune: [...BASE, "path", "parents"],
   acl: [...BASE, "subject", "rights", "until", "vector"],
   cutoff: [...BASE, "subject", "limit", "subjectEpoch"],
   close: [...BASE, "subject", "limit", "subjectEpoch"],
@@ -69,7 +75,7 @@ const REQUIRED: Record<Kind, Field[]> = {
   put: ["path", "vector"],
   delete: ["path", "vector"],
   resolve: ["path", "vector", "parents", "winner"],
-  prune: ["path", "vector"],
+  prune: ["path", "parents"],
   acl: ["subject", "vector"],
   cutoff: ["subject", "subjectEpoch"],
   close: ["subjectEpoch"],
@@ -113,6 +119,8 @@ export function checkRecord(r: SyncRecord): void {
   for (const f of REQUIRED[r.kind]) if (!has.includes(f)) bad("missing_field", `${r.kind} needs ${f}`);
   if (r.path !== undefined) checkPath(r.path);
   for (const f of ["size", "mtime", "rights", "until", "limit"] as const) if (r[f] !== undefined && !isUint(r[f])) bad("bad_uint", f);
+  for (const f of ["mtime", "until"] as const) if ((r[f] ?? 0) > MAX_TIME) bad("bad_time", `${f} past the last time a Date can show`);
+  for (const f of ["chunks", "vector", "parents", "copies"] as const) if ((r[f]?.length ?? 0) > MAX_ITEMS[f]) bad("too_long", `too many ${f}`);
   if (r.rights !== undefined && r.rights & ~15) bad("bad_record", "unknown rights bits");
   if (r.subject !== undefined && !isBytes(r.subject, 32)) bad("bad_record", "subject must be 32 bytes");
   if (r.subjectEpoch !== undefined && !isBytes(r.subjectEpoch, 16)) bad("bad_record", "subjectEpoch must be 16 bytes");
@@ -144,6 +152,11 @@ export function checkRecord(r: SyncRecord): void {
       const self = r.vector.find((v) => equalBytes(v.replicaId, r.replicaId) && equalBytes(v.epoch, r.epoch));
       if (!self || self.counter !== r.counter) bad("bad_record", "a new version's vector holds its author at the record's counter");
     }
+  }
+  if (r.kind === "prune") {
+    const ps = r.parents!;
+    for (const p of ps) checkVRef(p, "pruned version");
+    for (let i = 1; i < ps.length; i++) if (compareBytes(vrefKey(ps[i - 1]!), vrefKey(ps[i]!)) >= 0) bad("bad_order", "pruned versions must be sorted and unique");
   }
   if (r.kind === "resolve") {
     const ps = r.parents!;
@@ -230,6 +243,7 @@ const MAX_LIST = 1 << 20;
 
 /** Reads one record; rejects anything encodeRecord would not have written. */
 export function decodeRecord(b: Uint8Array): SyncRecord {
+  if (b.length > MAX_RECORD_BYTES) bad("too_long", "a record is at most 16 MiB");
   const rd = new Reader(b);
   const readRef = (): Ref => ({ replicaId: rd.raw(32).slice(), epoch: rd.raw(16).slice(), counter: rd.uint() });
   const readVRef = (): VRef => ({ ...readRef(), hash: rd.raw(32).slice() });

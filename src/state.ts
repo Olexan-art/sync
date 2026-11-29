@@ -63,12 +63,18 @@ export interface Conflict {
 }
 
 export interface Policy {
+  /** Current owners: the genesis owner and those it made owners and did not demote. */
   owners: Set<string>;
+  /** Everyone ever given write (or owner); write is taken away by revocation, never by forgetting a grant. */
   writers: Set<string>;
-  /** Principals whose write right was taken away (an `acl` head of theirs without write). */
+  /** Principals whose write right was taken away (a current `acl` of theirs without write). */
   revoked: Set<string>;
-  /** How far the records of each actor of a revoked principal count (absent: none of them). */
+  /** Former owners (demoted by the genesis owner): their `acl` records count only within their window. */
+  demoted: Set<string>;
+  /** How far the records of each actor of a revoked or demoted principal count (absent: none of them). */
   cutoffs: Map<string, number>;
+  /** Rounds the fixed point took (it always converges: what it accepts and every limit only grow). */
+  rounds: number;
 }
 
 export interface State {
@@ -91,62 +97,100 @@ export function principalOf(f: Folder, replicaId: Uint8Array): string {
   return f.principalOf?.(replicaId) ?? hex(replicaId);
 }
 
-/** SPEC 5.2: owners, writers, revocations and cutoffs, iterated to a fixed point. */
+/** The current versions among acl records about one subject: those no other one dominates. */
+function aclHeads(hs: readonly Held[]): Held[] {
+  return hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
+}
+
+/**
+ * SPEC 5.2: owners, writers, revocations and cutoffs.
+ * - Owner status is the genesis owner's alone to give and take; other owners manage plain writers only. So owners
+ *   cannot revoke each other, and nothing here can go round in a circle.
+ * - Then a fixed point in which the accepted acl records and every window limit only grow, so it always converges.
+ */
 export function computePolicy(f: Folder, all: readonly Held[]): { policy: Policy; ok: (h: Held) => boolean } {
-  let policy: Policy = { owners: new Set([f.owner]), writers: new Set([f.owner]), revoked: new Set(), cutoffs: new Map() };
   const who = (id: Uint8Array) => principalOf(f, id);
-  const within = (p: Policy, r: SyncRecord) => !p.revoked.has(who(r.replicaId)) || r.counter <= (p.cutoffs.get(actorKey(r)) ?? 0);
-  const okIn = (p: Policy, h: Held): boolean => {
-    const r = h.rec;
-    if (r.kind === "close") return true;
-    if (!within(p, r)) return false;
-    return r.kind === "acl" ? p.owners.has(who(r.replicaId)) : p.writers.has(who(r.replicaId));
-  };
   const acls = all.filter((h) => h.rec.kind === "acl");
   const cuts = all.filter((h) => h.rec.kind === "cutoff");
-  for (let round = 0; round < 64; round++) {
-    const owners = new Set([f.owner]);
-    const writers = new Set([f.owner]);
+  const actorPrincipal = (k: string) => who(Uint8Array.from(Buffer.from(k.slice(0, 64), "hex")));
+
+  // stratum 0: the genesis owner's acl records decide who is (or was) an owner
+  const fromGenesis = new Map<string, Held[]>();
+  for (const h of acls) if (who(h.rec.replicaId) === f.owner) {
+    const subject = hex(h.rec.subject!);
+    fromGenesis.set(subject, [...(fromGenesis.get(subject) ?? []), h]);
+  }
+  const everOwners = new Set([f.owner]);
+  const demoted = new Set<string>();
+  for (const [subject, hs] of fromGenesis) {
+    if (subject === f.owner) continue;
+    if (!hs.some((h) => (h.rec.rights ?? 0) & RIGHTS.owner)) continue;
+    everOwners.add(subject);
+    if (aclHeads(hs).some((h) => !((h.rec.rights ?? 0) & RIGHTS.owner))) demoted.add(subject);
+  }
+  const owners = new Set([...everOwners].filter((o) => !demoted.has(o)));
+
+  let limits = new Map<string, number>();
+  let revoked = new Set<string>();
+  let writers = new Set(everOwners);
+  const inWindow = (r: SyncRecord, limited: Set<string>) => !limited.has(who(r.replicaId)) || r.counter <= (limits.get(actorKey(r)) ?? 0);
+  const okIn = (h: Held): boolean => {
+    const r = h.rec;
+    const author = who(r.replicaId);
+    if (r.kind === "close") return true;
+    if (r.kind === "acl") {
+      if (!everOwners.has(author)) return false;
+      if (author !== f.owner) {
+        // other owners manage plain writers only: nothing about owners, no owner bit
+        if (everOwners.has(hex(r.subject!)) || (r.rights ?? 0) & RIGHTS.owner) return false;
+        if (demoted.has(author) || revoked.has(author)) return inWindow(r, new Set([author]));
+      }
+      return true;
+    }
+    return writers.has(author) && inWindow(r, revoked);
+  };
+  let accepted = 0;
+  let rounds = 0;
+  for (rounds = 1; rounds <= 10_000; rounds++) {
     const bySubject = new Map<string, Held[]>();
+    const nextWriters = new Set(everOwners);
+    let count = 0;
     for (const h of acls) {
-      if (!okIn(policy, h)) continue;
+      if (!okIn(h)) continue;
+      count++;
       const subject = hex(h.rec.subject!);
-      const rights = h.rec.rights ?? 0;
-      if (rights & RIGHTS.owner) owners.add(subject);
-      if (rights & (RIGHTS.write | RIGHTS.owner)) writers.add(subject); // write rights only grow; revocation cuts
+      if ((h.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)) nextWriters.add(subject); // write rights only grow
       bySubject.set(subject, [...(bySubject.get(subject) ?? []), h]);
     }
-    for (const o of owners) writers.add(o);
-    // revoked: some current acl of the principal (a head among its acl versions) lacks write
-    const revoked = new Set<string>();
+    const nextRevoked = new Set<string>();
     for (const [subject, hs] of bySubject) {
       if (subject === f.owner) continue;
-      const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
-      if (heads.some((x) => !((x.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)))) revoked.add(subject);
+      if (aclHeads(hs).some((x) => !((x.rec.rights ?? 0) & (RIGHTS.write | RIGHTS.owner)))) nextRevoked.add(subject);
     }
-    const limits = new Map<string, number>();
-    const raise = (k: string, n: number) => limits.set(k, Math.max(limits.get(k) ?? 0, n));
-    // cutoffs published by writers (never by the actor's own principal)...
+    const limited = new Set([...nextRevoked, ...demoted]);
+    const next = new Map(limits); // limits only grow
+    const raise = (k: string, n: number) => next.set(k, Math.max(next.get(k) ?? 0, n));
     for (const h of cuts) {
       const r = h.rec;
-      if (!within(policy, r) || !writers.has(who(r.replicaId))) continue;
+      if (!okIn(h)) continue;
       if (who(r.replicaId) === who(r.subject!)) continue; // nobody extends their own window
       raise(actorKey({ replicaId: r.subject!, epoch: r.subjectEpoch! }), r.limit ?? 0);
     }
-    // ...and causal closure: what an accepted record was written on counts too (a resolve advances its author's
-    // entry, so building on a resolve shows in the vector)
     for (const h of all) {
-      if (!okIn(policy, h)) continue;
-      for (const v of h.rec.vector ?? []) if (revoked.has(who(v.replicaId))) raise(actorKey(v), v.counter);
+      if (!okIn(h)) continue;
+      for (const v of h.rec.vector ?? []) if (limited.has(who(v.replicaId))) raise(actorKey(v), v.counter);
     }
-    const cutoffs = new Map<string, number>();
-    for (const [k, n] of limits) if (revoked.has(who(Uint8Array.from(Buffer.from(k.slice(0, 64), "hex"))))) cutoffs.set(k, n);
-    const next: Policy = { owners, writers, revoked, cutoffs };
-    const same = eqSet(owners, policy.owners) && eqSet(writers, policy.writers) && eqSet(revoked, policy.revoked) && eqMap(cutoffs, policy.cutoffs);
-    policy = next;
+    for (const k of [...next.keys()]) if (!limited.has(actorPrincipal(k))) next.delete(k);
+    const same = count === accepted && eqSet(nextRevoked, revoked) && eqSet(nextWriters, writers) && eqMap(next, limits);
+    accepted = count;
+    revoked = nextRevoked;
+    writers = nextWriters;
+    limits = next;
     if (same) break;
   }
-  return { policy, ok: (h) => okIn(policy, h) };
+  if (rounds > 10_000) throw new Error("computePolicy did not converge"); // cannot happen: everything it accepts only grows
+  const policy: Policy = { owners, writers, revoked, demoted, cutoffs: limits, rounds };
+  return { policy, ok: okIn };
 }
 
 const eqSet = (a: Set<string>, b: Set<string>) => a.size === b.size && [...a].every((x) => b.has(x));
@@ -182,19 +226,32 @@ const writeVRef = (w: Writer, r: VRef) => w.raw(r.replicaId).raw(r.epoch).uint(r
 /** The key of one exact record. */
 export const exactKey = (r: Ref, hash: Uint8Array): string => `${refKey(r)}:${hex(hash)}`;
 
+/** The longest name a copy gets, in UTF-8 bytes (what most file systems take). */
+export const COPY_NAME_BYTES = 255;
+
 /** SPEC 5.4: where the conflict copy of `origin` (a losing version of `path`) lives. */
 export function copyPath(folderId: Uint8Array, path: string, origin: VRef, mtime: number): string {
   const w = new Writer().raw(enc.encode("hromada-sync/1 copy")).raw(new Uint8Array([0])).raw(folderId).string(path);
   const id = hex(new Uint8Array(createHash("sha256").update(writeVRef(w, origin).done()).digest())).slice(0, 6);
   const slash = path.lastIndexOf("/");
-  const dir = path.slice(0, slash + 1);
+  let dir = path.slice(0, slash + 1);
   const name = path.slice(slash + 1);
   const dot = name.lastIndexOf(".");
-  const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
-  const d = new Date(mtime);
+  let [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+  const d = new Date(Math.min(Math.max(mtime, 0), 8_640_000_000_000_000));
   const p2 = (n: number) => String(n).padStart(2, "0");
-  const t = `${d.getUTCFullYear()}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}-${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`;
-  return `${dir}${stem}.sync-conflict-${t}-${id}${ext}`;
+  const t = `${String(d.getUTCFullYear()).padStart(4, "0")}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())}-${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`;
+  const suffix = `.sync-conflict-${t}-${id}`;
+  // a file system takes 255 bytes a name: shorten the extension (if it is long), then the stem, a code point at a time
+  const bytes = (x: string) => Buffer.byteLength(x, "utf8");
+  if (bytes(ext) > 32) ext = "";
+  let cps = Array.from(stem);
+  while (cps.length && bytes(cps.join("") + suffix + ext) > COPY_NAME_BYTES) cps.pop();
+  stem = cps.join("").normalize("NFC");
+  while (bytes(stem + suffix + ext) > COPY_NAME_BYTES) { cps = Array.from(stem); cps.pop(); stem = cps.join("").normalize("NFC"); }
+  // and a path 4096: a copy that would not fit beside the file goes to the top of the folder
+  if (bytes(dir + stem + suffix + ext) > 4096) dir = "";
+  return `${dir}${stem}${suffix}${ext}`;
 }
 
 /** The heads among the versions of a path (SPEC 5.3): a version an accepted resolve names as a parent is settled - its

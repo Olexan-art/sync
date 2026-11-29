@@ -5,7 +5,8 @@ import { hex } from "../src/enc.js";
 import { replicaKey } from "../src/batch.js";
 import { RIGHTS, decodeRecord, type Ref } from "../src/record.js";
 import { Replica, SyncError, type ReplicaEvent } from "../src/replica.js";
-import { viewDigest } from "../src/state.js";
+import { COPY_NAME_BYTES, copyPath, viewDigest } from "../src/state.js";
+import { signBatch } from "../src/batch.js";
 import { checkInvariants } from "../src/invariants.js";
 import { compare, merge } from "../src/vector.js";
 
@@ -446,4 +447,68 @@ test("regression: a record waits for every lower counter of its actor, whatever 
   assert.deepEqual(b!.view().get("w.txt")!.sha256, sha("base"), "the later record waits for the gap");
   b!.receiveRecords(first);
   assert.deepEqual(b!.view().get("w.txt")!.sha256, sha("second"));
+});
+
+// ---------- review fixes ----------
+
+test("owners: co-owners revoking each other (raw signed records) cannot make the policy go round", () => {
+  const [g, a, b] = folder(3, { grant: false });
+  g!.grant(a!.principal, RIGHTS.owner | RIGHTS.write);
+  g!.grant(b!.principal, RIGHTS.owner | RIGHTS.write);
+  meshAll([g!, a!, b!]);
+  assert.throws(() => a!.revoke(b!.principal), (x) => x instanceof SyncError && x.code === "genesis_only");
+  // bypass the check: a and b sign acl records revoking each other
+  const raw = (who: Replica, subject: Replica) => {
+    const { key, epoch, counter } = who.identity;
+    return signBatch(key, { meshId, folderId }, [{ kind: "acl", replicaId: key.replicaId, epoch, counter, subject: subject.replicaId, vector: [{ replicaId: key.replicaId, epoch, counter }] }]);
+  };
+  const ab = raw(a!, b!);
+  const ba = raw(b!, a!);
+  for (const r of [g!, a!, b!]) {
+    r.receive(ab);
+    r.receive(ba);
+  }
+  for (const r of [g!, a!, b!]) {
+    const p = r.state().policy;
+    assert.ok(p.rounds < 10, `rounds ${p.rounds}`);
+    assert.ok(p.owners.has(a!.principal) && p.owners.has(b!.principal), "only the first owner manages owners");
+    assert.ok(!p.revoked.has(a!.principal) && !p.revoked.has(b!.principal));
+  }
+});
+
+test("owners: the first owner demotes an owner to a plain writer; its later acl records do not count", () => {
+  const [g, a, b] = folder(3, { grant: false });
+  g!.grant(a!.principal, RIGHTS.owner | RIGHTS.write);
+  g!.grant(b!.principal, RIGHTS.write);
+  meshAll([g!, a!, b!]);
+  g!.grant(a!.principal, RIGHTS.write);
+  meshAll([g!, a!, b!]);
+  const p = b!.state().policy;
+  assert.ok(!p.owners.has(a!.principal) && p.demoted.has(a!.principal));
+  assert.ok(a!.canWrite(), "still a writer");
+  assert.throws(() => a!.revoke(b!.principal), (x) => x instanceof SyncError && x.code === "not_owner");
+});
+
+test("until: the state never reads a clock; an owner revokes expired grants with an ordinary revocation", () => {
+  const [g, a] = folder(2, { grant: false });
+  g!.grant(a!.principal, RIGHTS.write, 5_000);
+  meshAll([g!, a!]);
+  assert.ok(a!.canWrite(), "the grant counts whatever the time is");
+  assert.deepEqual(g!.expireGrants(4_999), []);
+  assert.deepEqual(g!.expireGrants(5_000), [a!.principal]);
+  meshAll([g!, a!]);
+  assert.ok(!a!.canWrite());
+});
+
+test("copy names fit a file system: 255 bytes a name, 4096 a path, valid at the last time a Date can show", () => {
+  const fid = new Uint8Array(16).fill(1);
+  const origin = { replicaId: seed(1), epoch: new Uint8Array(16), counter: 1, hash: new Uint8Array(32) };
+  const long = "\u0439".repeat(120) + ".txt"; // 244 bytes
+  const p = copyPath(fid, "dir/" + long, origin, 1_700_000_000_000);
+  const name = p.slice(4);
+  assert.ok(Buffer.byteLength(name) <= COPY_NAME_BYTES, String(Buffer.byteLength(name)));
+  assert.ok(name.endsWith(".txt") && name.includes(".sync-conflict-"));
+  const deep = Array.from({ length: 40 }, () => "d".repeat(100)).join("/") + "/f.txt";
+  assert.ok(Buffer.byteLength(copyPath(fid, deep, origin, 1)) <= 4096);
+  assert.doesNotMatch(copyPath(fid, "a.txt", origin, 8_640_000_000_000_000), /NaN/);
 });

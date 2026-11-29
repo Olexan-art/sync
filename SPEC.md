@@ -35,17 +35,17 @@ A record is a sequence of fields `uint tag, value`:
 | 5 | `path` | string | NFC, `/`-separated, relative, no empty, `.` or `..` segment, no NUL, at most 4096 bytes |
 | 6 | `type` | uint | 1 file, 2 dir (3 link reserved, rejected in format 1) |
 | 7 | `size` | uint | bytes |
-| 8 | `mtime` | uint | milliseconds since 1970-01-01 UTC |
+| 8 | `mtime` | uint | milliseconds since 1970-01-01 UTC, at most 8 640 000 000 000 000 (the last moment a JavaScript `Date` shows) |
 | 9 | `flags` | uint | bit 0: executable; other bits must be 0 |
 | 10 | `sha256` | bytes32 | of the whole file |
 | 11 | `chunks` | list<`uint len`, `bytes32 sha`> | in file order; lengths add up to `size`; each 1..262144 |
 | 12 | `vector` | list<`ref`> | sorted by `replicaId` then `epoch` (bytewise); one entry per actor |
-| 13 | `parents` | list<`vref`> | sorted bytewise by their encoding; at least 2; no repeats |
+| 13 | `parents` | list<`vref`> | sorted bytewise by their encoding, no repeats; resolve: the heads it settles (at least 2); prune: the versions whose bytes were pruned |
 | 14 | `winner` | vref | the origin version whose content wins |
 | 15 | `copies` | list<`string path`, `vref of`> | sorted by path (UTF-8 bytes) |
 | 16 | `subject` | bytes32 | a member's `mainDevId` (acl); an author's `replicaId` (cutoff); close: the `replicaId` of the epoch it continues, when not its own |
 | 17 | `rights` | uint | bits: 1 read, 2 write, 4 relay, 8 owner; other bits must be 0 |
-| 18 | `until` | uint | milliseconds since 1970-01-01 UTC |
+| 18 | `until` | uint | milliseconds since 1970-01-01 UTC, at most 8 640 000 000 000 000; see 5.2 for what reads it |
 | 19 | `limit` | uint | cutoff: the highest counter accepted; close: how far the continued epoch is held |
 | 20 | `subjectEpoch` | bytes16 | cutoff: the epoch the limit applies to; close: the epoch it continues |
 
@@ -62,8 +62,8 @@ another type must be present and non-empty.
 | flags | O | - | O | - | - | - | - |
 | sha256 | R (file) | - | R (file) | - | - | - | - |
 | chunks | O (file, size > 0) | - | O (file, size > 0) | - | - | - | - |
-| vector | R | R | R | R | R | - | - |
-| parents | - | - | R | - | - | - | - |
+| vector | R | R | R | - | R | - | - |
+| parents | - | - | R | R | - | - | - |
 | winner | - | - | R | - | - | - | - |
 | copies | - | - | O | - | - | - | - |
 | subject | - | - | - | - | R | R | O |
@@ -79,6 +79,13 @@ vectors plus its author's entry (so whatever is built on a resolve shows it in i
 content so that it stands alone. `winner` and every copy's `of` name
 **origin versions** - `put` records holding the content - not intermediate resolves; copy paths are unique (a copy
 of the winner appears only for a fork version, 5.3). `resolutionId = SHA-256("hromada-sync/1 resolution" 0x00 || list<vref> parents)`.
+
+**Limits.** An encoded record is at most 16 MiB; lists hold at most `chunks` 1 048 576, `vector` 65 536, `parents`
+4096, `copies` 4096 items. A reader checks the size before parsing anything.
+
+**prune** records that the bytes of the listed versions (`parents`) were removed from the trash by the retention
+policy; it changes no path and no head. It exists so that `explain()` can tell where a version went; its use belongs
+to stage 0.3.
 
 ## 3. Merkle tree (RFC 9162, section 2.1)
 
@@ -148,20 +155,29 @@ causal point. Otherwise they are concurrent. `merge(a, b)` takes the larger coun
 Inputs: the folder's genesis owner (a principal, given with the folder) and a `principalOf(replicaId)` mapping
 (verified device bindings; a replica without one is its own principal).
 
-- **Owners**: the genesis owner, plus the subject of every accepted `acl` with the owner bit.
+- **Owners are the genesis owner's alone to manage.** The subject of an `acl` by the genesis owner with the owner bit
+  is an owner; when the current genesis `acl` versions of that subject (heads: those no other dominates) lack the owner
+  bit, it is **demoted**. Other owners' `acl` records about an owner, or carrying the owner bit, do not count. So owners
+  cannot revoke each other and the rules below have no cycle.
 - **Writers**: owners, plus the subject of every accepted `acl` that **ever** granted write. Write rights only grow;
-  they are taken away by revocation, below.
-- **Revoked**: a principal (not the genesis owner) with an accepted `acl` head - among its `acl` versions, one no other
-  dominates - without write. Revocation covers **every actor** of the principal, including ones nobody had seen yet.
-- **Window of a revoked actor**: its records count up to a limit, the maximum of (a) the limits of accepted `cutoff`
-  records for it by writers other than its own principal, and (b) every counter of it that an accepted record's
-  `vector` holds (causal closure: what an accepted record was written on counts too). Without either, none of its
-  records count. A writer that learns of a revocation publishes a `cutoff` with the highest counter of each such actor
-  it had accepted, so every change some honest replica took survives everywhere, and nothing later does. A revoked
-  principal publishes no cutoffs (its own records are outside its window).
-- A record is **accepted** when its author's principal is a writer (an owner, for `acl`) and, if that principal is
-  revoked, the record is within its actor's window. `close` records always count. These rules refer to each other; a
-  replica iterates them to a fixed point.
+  they are taken away by revocation.
+- **Revoked**: a principal (not the genesis owner) with a current accepted `acl` - a head among its versions - without
+  write. Revocation covers **every actor** of the principal, including ones nobody had seen yet.
+- **Window of an actor of a revoked or demoted principal**: its records count up to a limit, the maximum of (a) the
+  limits of accepted `cutoff` records for it by writers other than its own principal, and (b) every counter of it an
+  accepted record's `vector` holds (causal closure). For a revoked principal the window bounds all its records; for a
+  demoted one only its `acl` records. A writer that learns of a revocation or demotion publishes a `cutoff` with the
+  highest counter of each such actor it had accepted; a revoked principal publishes none.
+- A record is **accepted** when: `close` - always; `acl` - its author is or was an owner (within its window once
+  demoted or revoked) and, unless it is the genesis owner, the record is about a non-owner and carries no owner bit;
+  anything else - its author's principal is a writer and, if revoked, the record is within its window.
+- **Fixed point.** The accepted `acl` records and every window limit only grow from one round to the next, so the
+  iteration always ends; implementations iterate until nothing changes.
+- **`until` is never read here**: the state is a pure function of the records and never looks at a clock. `until`
+  works in two places outside it: for **reading**, each side checks it on every `pvm-sync-*` call and chunk request
+  against its own clock (the transport); for **writing**, an owner replica, on its own clock, revokes every grant whose
+  `until` has passed with an ordinary signed revocation (`acl` without write plus cutoffs), which then counts
+  everywhere the same.
 
 ### 5.3 Heads of a path
 
@@ -190,6 +206,9 @@ and so does every fork version with file content, the winner included (one copy 
 - the copy's path is the original's directory plus `<stem>.sync-conflict-<YYYYMMDD-HHMMSS>-<first 6 hex of
   copyId><ext>`, where the time is the origin's `mtime` in UTC and `<ext>` is the last `.`-suffix of the name (none for
   names without one or starting with their only dot);
+- the name is at most **255 UTF-8 bytes** (what file systems take): an `<ext>` over 32 bytes is dropped, then the stem
+  is shortened a code point at a time from its end and normalised to NFC again; if directory plus name would pass 4096
+  bytes, the copy goes to the top of the folder (no directory);
 - until some replica records it, the copy is a **virtual** head of that path with an empty vector, so any real record
   there (the resolver's `put` of the copy, a later edit or delete) supersedes it.
 

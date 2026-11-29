@@ -82,7 +82,7 @@ test("records: every kind round-trips byte for byte", () => {
       winner: vref(A, 2),
       copies: [{ path: "doc.sync-conflict-20261129-120000-abcdef.txt", of: vref(B, 2) }],
     },
-    { kind: "prune", ...A, counter: 5, path: "x", vector: [ref(B, 1)] },
+    { kind: "prune", ...A, counter: 5, path: "x", parents: [vref(B, 1)] },
     { kind: "acl", ...A, counter: 6, subject: bytes(32, 0x44), rights: 3, until: 1_800_000_000_000, vector: [ref(A, 6)] },
     { kind: "cutoff", ...A, counter: 7, subject: B.replicaId, subjectEpoch: B.epoch, limit: 41 },
     { kind: "close", ...A, counter: 8, subjectEpoch: bytes(16, 9), limit: 8 },
@@ -301,4 +301,13 @@ test("batch: two valid records with one recordId and different bytes are both ve
   const y = verifyRecord(two.records[0]!, proveRecord(two, 0), scope);
   assert.equal(x.counter, y.counter);
   assert.notDeepEqual(one.records[0], two.records[0]);
+});
+
+test("records: limits - the last time a Date can show, list sizes, record size", () => {
+  const f = file();
+  assert.throws(() => encodeRecord({ ...f, mtime: 8_640_000_000_000_001 }), code("bad_time"));
+  assert.doesNotThrow(() => encodeRecord({ ...f, mtime: 8_640_000_000_000_000 }));
+  assert.throws(() => decodeRecord(new Uint8Array(16 * 1024 * 1024 + 1)), code("too_long"));
+  const many = Array.from({ length: 4097 }, (_, i) => vref(B, i + 1));
+  assert.throws(() => encodeRecord({ kind: "prune", ...A, counter: 1, path: "x", parents: sortVRefs(many) }), code("too_long"));
 });

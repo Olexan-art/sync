@@ -7,6 +7,8 @@ import { equalBytes, hex } from "./enc.js";
 import { inclusionPath, leafHash } from "./merkle.js";
 import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type RecordProof, type ReplicaKey, type SignedBatch, type Stub } from "./batch.js";
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
+import { compare } from "./vector.js";
+import { RIGHTS } from "./record.js";
 import { computeState, contentKey, principalOf, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
 import { actorKey, bump, merge, refKey } from "./vector.js";
 
@@ -197,20 +199,53 @@ export class Replica {
   }
 
   /** Owners: give `principal` (hex) rights (bits of RIGHTS), optionally until a time. */
-  grant(principal: string, rights: number, until?: number): SyncRecord {
-    if (!this.isOwner()) throw new SyncError("not_owner");
+  /** Owners: give `principal` (hex) rights (bits of RIGHTS), optionally until a time. Owner status is the genesis
+   * owner's alone to give and take (SPEC 5.2); taking it away also publishes cutoffs, as a revocation does. */
+  grant(principal: string, rights: number, until?: number): SyncRecord[] {
+    const p = this.state().policy;
+    if (!p.owners.has(this.principal)) throw new SyncError("not_owner");
+    const aboutOwner = p.owners.has(principal) || p.demoted.has(principal) || (rights & RIGHTS.owner) !== 0;
+    if (aboutOwner && this.principal !== this.folder.owner) throw new SyncError("genesis_only", "only the folder's first owner manages owners");
     const subject = Uint8Array.from(Buffer.from(principal, "hex"));
     const prev = this.held().filter((s) => s.rec.kind === "acl" && hex(s.rec.subject!) === principal).map((s) => s.rec.vector!);
-    return this.author({ kind: "acl", subject, ...(rights ? { rights } : {}), ...(until ? { until } : {}), vector: merge(...prev) }, true);
+    const out = [this.author({ kind: "acl", subject, ...(rights ? { rights } : {}), ...(until ? { until } : {}), vector: merge(...prev) }, true)];
+    const demoting = p.owners.has(principal) && !(rights & RIGHTS.owner);
+    if (demoting || !(rights & (RIGHTS.write | RIGHTS.owner))) out.push(...this.cutOff(principal));
+    return out;
   }
 
   /** Owners: take `principal`'s rights away; its records already accepted somewhere stay (SPEC 5.2). */
   revoke(principal: string): SyncRecord[] {
+    return this.grant(principal, 0);
+  }
+
+  /** Cutoffs at the highest counter of each actor of `principal` this replica accepted. */
+  private cutOff(principal: string): SyncRecord[] {
     this.state(); // brings acceptedMax up to date
-    const out = [this.grant(principal, 0)];
+    const out: SyncRecord[] = [];
     const actors = new Map<string, { replicaId: Uint8Array; epoch: Uint8Array }>();
     for (const s of this.held()) if (principalOf(this.folder, s.rec.replicaId) === principal) actors.set(actorKey(s.rec), { replicaId: s.rec.replicaId, epoch: s.rec.epoch });
     for (const [k, a] of actors) out.push(this.author({ kind: "cutoff", subject: a.replicaId, subjectEpoch: a.epoch, ...(this.acceptedMax.get(k) ? { limit: this.acceptedMax.get(k)! } : {}) }, false));
+    return out;
+  }
+
+  /** Owners: `until` for writing (SPEC 5.2). The state never reads a clock; an owner replica calls this with its own
+   * time, and every grant whose `until` has passed is revoked by an ordinary, signed revocation. Returns the principals. */
+  expireGrants(now = Date.now()): string[] {
+    const st = this.state();
+    if (!st.policy.owners.has(this.principal)) return [];
+    const bySubject = new Map<string, Held[]>();
+    for (const h of st.accepted) if (h.rec.kind === "acl") bySubject.set(hex(h.rec.subject!), [...(bySubject.get(hex(h.rec.subject!)) ?? []), h]);
+    const out: string[] = [];
+    for (const [subject, hs] of bySubject) {
+      if (st.policy.revoked.has(subject) || subject === this.folder.owner) continue;
+      const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
+      if (!heads.some((x) => x.rec.until && x.rec.until <= now)) continue;
+      if (subject !== this.principal && (this.principal === this.folder.owner || !(st.policy.owners.has(subject) || st.policy.demoted.has(subject)))) {
+        this.revoke(subject);
+        out.push(subject);
+      }
+    }
     return out;
   }
 
@@ -358,15 +393,15 @@ export class Replica {
     if (leaves.size && !leaves.has(leaf)) this.emit({ type: "equivocation", actor: actorKey(s.rec), counter: s.rec.counter });
     if (list) list.push(s);
     else this.store.set(k, [s]);
-    this.known.add(Buffer.from(s.bytes).toString("base64"));
+    this.known.add(hex(s.hash));
     this.cache = undefined;
     return true;
   }
 
   private readonly known = new Set<string>();
-  /** Whether these exact record bytes are held. */
+  /** Whether these exact record bytes are held (by their SHA-256: 64 hex characters per record, not the record). */
   private holds(bytes: Uint8Array): boolean {
-    return this.known.has(Buffer.from(bytes).toString("base64"));
+    return this.known.has(hex(sha(bytes)));
   }
 
   /** Takes stubs of records a peer compacted away. Returns how many were new. */
@@ -420,9 +455,10 @@ export class Replica {
   /** SPEC 5.2: when an owner cut an actor off, publish the highest counter of it this replica had accepted. */
   private followCutoffs() {
     const st = this.state();
-    if (!this.canWrite() || !st.policy.revoked.size) return;
+    const limited = new Set([...st.policy.revoked, ...st.policy.demoted]);
+    if (!this.canWrite() || !limited.size) return;
     const actors = new Map<string, SyncRecord>();
-    for (const s of this.held()) if (st.policy.revoked.has(principalOf(this.folder, s.rec.replicaId))) actors.set(actorKey(s.rec), s.rec);
+    for (const s of this.held()) if (limited.has(principalOf(this.folder, s.rec.replicaId))) actors.set(actorKey(s.rec), s.rec);
     for (const [k, r] of actors) {
       const mine = this.acceptedMax.get(k) ?? 0;
       if (mine <= (st.policy.cutoffs.get(k) ?? 0)) continue;
