@@ -37,8 +37,15 @@ export interface DiskEntry {
   vector: HexRef[];
 }
 
+/** PLAN.md 4: this replica's own policy. `both`: its changes are announced and the others' applied; `send`: its changes
+ * are announced, the others' never written here (`override()` makes its own the newest); `receive`: its changes stay
+ * here, unannounced, and the others' are applied (`revert()` gives the local ones up for the network's). */
+export type FolderMode = "both" | "send" | "receive";
+
 export interface FolderOptions {
   meshId: Uint8Array;
+  /** This replica's mode (default `both`); can be changed with `setMode`. */
+  mode?: FolderMode;
   /** Gets a chunk from elsewhere (the transport) when neither the folder nor the trash has it. */
   fetch?: (sha256: Uint8Array) => Promise<Uint8Array | undefined>;
   fs?: DiskFs;
@@ -90,6 +97,8 @@ const keyOf = (e: { type: "file" | "dir"; size?: number; exec?: boolean; sha256?
   const s = typeof e.sha256 === "string" ? e.sha256 : hex(e.sha256!);
   return `file:${e.size ?? 0}:${e.exec ? 1 : 0}:${s}`;
 };
+/** What a record says of a file or folder on disk. */
+const contentOf = (d: DiskEntry) => (d.type === "dir" ? { type: "dir" as const, mtime: Math.floor(d.mtimeMs) } : { type: "file" as const, size: d.size, mtime: Math.floor(d.mtimeMs), sha256: fromHex(d.sha256!), chunks: d.chunks.map(([len, sha]) => ({ len, sha: fromHex(sha) })), ...(d.exec ? { exec: true } : {}) });
 const sameStat = (a: Stats, b: { size: number; mtimeMs: number; ino: number; ctimeMs?: number }) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && (b.ctimeMs === undefined || a.ctimeMs === b.ctimeMs);
 const depth = (p: string) => p.split("/").length;
 
@@ -273,6 +282,95 @@ export class SyncFolder {
     return { before, after: bytes.length };
   }
 
+  // ---------- modes (PLAN.md 4) ----------
+
+  get mode(): FolderMode {
+    return this.o.mode ?? "both";
+  }
+
+  /** Changes this replica's mode; the next sync works by it. */
+  setMode(mode: FolderMode): void {
+    if (mode !== "both" && mode !== "send" && mode !== "receive") throw new SyncError("bad_mode", String(mode));
+    (this.o as { mode?: FolderMode }).mode = mode;
+  }
+
+  /** `send`: makes what this disk holds the newest version of every path where the folder's state says otherwise
+   * (a write or a delete on top of every version known). Returns the paths. */
+  override(): Promise<string[]> {
+    return this.exclusive(async () => {
+      if (!this.replica.canWrite()) throw new SyncError("not_allowed", "this replica may not write to the folder");
+      const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+      this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+      const disk = await this.scan(report, true);
+      const view = this.replica.view();
+      const out: string[] = [];
+      const every = (p: string) => {
+        this.replica.resolveConflicts(new Set([p]));
+        return merge(...[...this.replica.state().accepted].filter((h) => h.rec.path === p).map((h) => h.rec.vector ?? []));
+      };
+      const paths = [...new Set([...disk.keys(), ...view.keys()])].filter((p) => !reserved(p) && !this.ignore.ignored(p, (disk.get(p) ?? view.get(p))?.type === "dir"));
+      for (const p of paths.filter((x) => disk.has(x)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))) {
+        const d = disk.get(p)!;
+        if (keyOf(view.get(p)) === keyOf(d)) continue;
+        const rec = this.replica.write(p, contentOf(d), { basis: every(p) });
+        this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
+        out.push(p);
+      }
+      for (const p of paths.filter((x) => !disk.has(x)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
+        this.replica.remove(p, { basis: every(p), type: view.get(p)!.type });
+        this.index.delete(p);
+        out.push(p);
+      }
+      await this.persistNow();
+      await this.writeJson("index.json", Object.fromEntries(this.index));
+      return out;
+    });
+  }
+
+  /** `receive`: gives up every local change for the network's version - the local files go to the trash. Returns the
+   * paths. */
+  revert(): Promise<string[]> {
+    return this.exclusive(async () => {
+      const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+      this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+      const disk = await this.scan(report, true);
+      const paths = [...new Set([...disk.keys(), ...this.index.keys()])].filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
+      const out: string[] = [];
+      for (const p of paths.sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
+        const d = disk.get(p);
+        if (d) {
+          if (d.type === "file") await this.removeLocal(p, d, d, report);
+          else await this.fs.rmdir(join(this.root, p)).catch(() => undefined); // a folder with nothing local left in it
+        }
+        this.index.delete(p); // the network's version is written by the pass below
+        out.push(p);
+      }
+      await this.syncNow({});
+      return out;
+    });
+  }
+
+  /** A local file that met a network change in `receive` mode moves aside: `name.local-<UTC time>.ext`. */
+  private async localCopy(p: string, d: DiskEntry): Promise<string> {
+    const slash = p.lastIndexOf("/");
+    const dir = p.slice(0, slash + 1);
+    const name = p.slice(slash + 1);
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    const ext = dot > 0 ? name.slice(dot) : "";
+    const t = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+    for (let n = 1; ; n++) {
+      const rel = `${dir}${stem}.local-${t}${n > 1 ? `-${n}` : ""}${ext}`;
+      if (await this.fs.lstat(join(this.root, rel)).then(() => true, () => false)) continue;
+      const abs = join(this.root, p);
+      await this.inside(dirname(abs));
+      const st = await this.fs.lstat(abs);
+      if (!sameStat(st, d)) throw Object.assign(new Error("changed while syncing (left for the next scan)"), { code: "changed" });
+      await this.fs.rename(abs, join(this.root, rel));
+      return rel;
+    }
+  }
+
   /** Where chunks this replica lacks come from (the transport sets it). */
   useFetch(fetch: FolderOptions["fetch"]): void {
     (this.o as { fetch?: FolderOptions["fetch"] }).fetch = fetch;
@@ -305,10 +403,11 @@ export class SyncFolder {
     this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
     const disk = await this.scan(report, o.full);
     await this.record(disk, report);
-    // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere
-    if (this.replica.canWrite()) this.replica.resolveConflicts();
+    // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
+    // replica in `receive` mode announces nothing, a resolution neither)
+    if (this.replica.canWrite() && this.mode !== "receive") this.replica.resolveConflicts();
     await this.persistNow();
-    await this.apply(disk, report);
+    if (this.mode !== "send") await this.apply(disk, report); // `send`: nothing of the others is written here
     await this.writeJson("index.json", Object.fromEntries(this.index));
     await this.writeJson("trash.json", this.trash);
     this.places = undefined;
@@ -422,6 +521,10 @@ export class SyncFolder {
       if (d && i && keyOf(d) === keyOf(i)) this.index.set(p, { ...d, vector: i.vector });
     }
     if (!changed.length) return;
+    if (this.mode === "receive") {
+      for (const p of changed) report.skipped.push({ path: p, reason: "a local change, kept here only (receive mode)" });
+      return;
+    }
     // a mass change pauses before it spreads (a disk not mounted right, ransomware)
     const synced = [...this.index.values()].filter((e) => e.type === "file").length;
     const deleted = changed.filter((p) => this.index.get(p)?.type === "file" && !disk.has(p)).length;
@@ -446,8 +549,7 @@ export class SyncFolder {
         this.index.set(p, { ...d, vector: toHexRefs(v.vector) });
         continue;
       }
-      const content = d.type === "dir" ? { type: "dir" as const, mtime: Math.floor(d.mtimeMs) } : { type: "file" as const, size: d.size, mtime: Math.floor(d.mtimeMs), sha256: fromHex(d.sha256!), chunks: d.chunks.map(([len, s]) => ({ len, sha: fromHex(s) })), ...(d.exec ? { exec: true } : {}) };
-      const rec = this.replica.write(p, content, { basis: this.basisFor(p, i) });
+      const rec = this.replica.write(p, contentOf(d), { basis: this.basisFor(p, i) });
       this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
       report.recorded.push(p);
     }
@@ -503,7 +605,24 @@ export class SyncFolder {
         continue;
       }
       if (this.ignore.ignored(p, (v ?? i)?.type === "dir")) continue;
-      if (keyOf(d) !== keyOf(i)) continue; // a local change not recorded (no right to write, or unstable): untouched
+      if (keyOf(d) !== keyOf(i)) {
+        // a local change not recorded (no right to write, receive mode, or unstable): untouched - unless, in receive
+        // mode, the network changed the path too: then the local file steps aside as a local-only copy (PLAN.md 7.6)
+        if (this.mode !== "receive" || !v || keyOf(v) === keyOf(i) || d?.type !== "file") continue;
+        try {
+          const copy = await this.localCopy(p, d);
+          report.skipped.push({ path: p, reason: `a local change met the network's: kept here as ${copy}` });
+        } catch (e) {
+          report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+          continue;
+        }
+        try {
+          await this.materialize(p, v, undefined, report);
+        } catch (e) {
+          report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+        }
+        continue;
+      }
       if (keyOf(v) === keyOf(i)) {
         if (v && i) i.vector = toHexRefs(v.vector);
         continue;
