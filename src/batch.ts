@@ -27,7 +27,17 @@ export function replicaKey(seed: Uint8Array = randomBytes(32)): ReplicaKey {
   return { replicaId: new Uint8Array(spki.subarray(SPKI_ED25519.length)), seed: new Uint8Array(seed), priv };
 }
 
-const pubKey = (replicaId: Uint8Array) => createPublicKey({ key: Buffer.concat([SPKI_ED25519, replicaId]), format: "der", type: "spki" });
+const keys = new Map<string, KeyObject>();
+const pubKey = (replicaId: Uint8Array) => {
+  const k = Buffer.from(replicaId).toString("hex");
+  let key = keys.get(k);
+  if (!key) {
+    if (keys.size > 4096) keys.clear();
+    key = createPublicKey({ key: Buffer.concat([SPKI_ED25519, replicaId]), format: "der", type: "spki" });
+    keys.set(k, key);
+  }
+  return key;
+};
 
 export interface BatchHeader {
   enc: number;
@@ -128,13 +138,23 @@ export function signBatch(key: ReplicaKey, o: { meshId: Uint8Array; folderId: Ui
   return { header, headerBytes, batchId: sha256(headerBytes), sig, records: enc };
 }
 
+/** Signatures already checked, keyed by the header and signature bytes: a batch forwarded record by record is verified
+ * once, not once per record. A pure function of the bytes, so caching it is safe. */
+const checked = new Map<string, boolean>();
 const sigOk = (h: BatchHeader, headerBytes: Uint8Array, sig: Uint8Array) => {
   if (sig.length !== 64) return false;
+  const k = Buffer.from(sig).toString("hex") + Buffer.from(headerBytes).toString("hex");
+  const known = checked.get(k);
+  if (known !== undefined) return known;
+  let ok = false;
   try {
-    return edVerify(null, signed(headerBytes), pubKey(h.replicaId), sig);
+    ok = edVerify(null, signed(headerBytes), pubKey(h.replicaId), sig);
   } catch {
-    return false;
+    ok = false;
   }
+  if (checked.size > 65536) checked.clear();
+  checked.set(k, ok);
+  return ok;
 };
 
 /** Checks a whole batch for a folder; returns its records decoded, or throws SyncFormatError. */

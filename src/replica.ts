@@ -334,14 +334,14 @@ export class Replica {
       set.add(leaf);
       m.set(k, set);
     };
-    for (const [k, list] of this.store) for (const s of list) add(k, hex(leafHash(s.bytes)));
+    for (const [k, list] of this.store) for (const s of list) add(k, leafOf(s));
     for (const [k, stubs] of this.stubStore) for (const leaf of stubs.keys()) add(k, leaf);
     return m;
   }
 
   private leavesOf(k: string): Set<string> {
     const out = new Set<string>();
-    for (const s of this.store.get(k) ?? []) out.add(hex(leafHash(s.bytes)));
+    for (const s of this.store.get(k) ?? []) out.add(leafOf(s));
     for (const leaf of this.stubStore.get(k)?.keys() ?? []) out.add(leaf);
     return out;
   }
@@ -351,12 +351,19 @@ export class Replica {
     const list = this.store.get(k);
     if (list?.some((x) => equalBytes(x.bytes, s.bytes))) return false;
     const leaves = this.leavesOf(k);
-    const leaf = hex(leafHash(s.bytes));
+    const leaf = leafOf(s);
     if (leaves.size && !leaves.has(leaf)) this.emit({ type: "equivocation", actor: actorKey(s.rec), counter: s.rec.counter });
     if (list) list.push(s);
     else this.store.set(k, [s]);
+    this.known.add(Buffer.from(s.bytes).toString("base64"));
     this.cache = undefined;
     return true;
+  }
+
+  private readonly known = new Set<string>();
+  /** Whether these exact record bytes are held. */
+  private holds(bytes: Uint8Array): boolean {
+    return this.known.has(Buffer.from(bytes).toString("base64"));
   }
 
   /** Takes stubs of records a peer compacted away. Returns how many were new. */
@@ -399,6 +406,7 @@ export class Replica {
   receiveRecords(list: readonly { bytes: Uint8Array; proof: RecordProof }[]): number {
     let fresh = 0;
     for (const x of list) {
+      if (this.holds(x.bytes)) continue; // already here: nothing to check
       const rec = verifyRecord(x.bytes, x.proof, this.scope());
       if (this.hold({ rec, bytes: x.bytes, hash: sha(x.bytes), proof: x.proof })) fresh++;
     }
@@ -448,6 +456,17 @@ export class Replica {
     for (const s of this.held()) if (!live.has(s) && s.proof) stubs.push({ leaf: leafHash(s.bytes), proof: s.proof });
     return { coverage, records: [...live].map((s) => ({ bytes: s.bytes, proof: s.proof! })), stubs };
   }
+}
+
+/** The hex Merkle leaf hash of a stored record, computed once. */
+const leaves = new WeakMap<Stored, string>();
+function leafOf(s: Stored): string {
+  let l = leaves.get(s);
+  if (!l) {
+    l = hex(leafHash(s.bytes));
+    leaves.set(s, l);
+  }
+  return l;
 }
 
 const isDataKind = (k: SyncRecord["kind"]) => k === "put" || k === "delete" || k === "resolve";
