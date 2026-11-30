@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.6.2)
+## 0.6.2 - 2026-11-30
 
 - **`hold`** (`FolderOptions`, also in `syncFolder` and `accept`): `hold: (path) => boolean`, asked on every pass. A held
   path's local changes are not recorded and the network's versions are not written to it; both wait in place and go on
