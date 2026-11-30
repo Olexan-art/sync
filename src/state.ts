@@ -94,6 +94,8 @@ export interface State {
    * by accepted resolves, and accepted records by their exact id. */
   versions: Map<string, Head[]>;
   named: Set<string>;
+  /** The exact records accepted resolves name as their winner (an origin a path reads when the record arrives). */
+  winners: Set<string>;
   byExact: Map<string, Held>;
 }
 
@@ -379,7 +381,11 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
     forks.set(actor, Math.min(forks.get(actor) ?? c, c));
   }
   const named = new Set<string>();
-  for (const h of accepted) if (h.rec.kind === "resolve") for (const p of h.rec.parents!) named.add(exactKey(p, p.hash));
+  const winners = new Set<string>();
+  for (const h of accepted) if (h.rec.kind === "resolve") {
+    for (const p of h.rec.parents!) named.add(exactKey(p, p.hash));
+    winners.add(exactKey(h.rec.winner!, h.rec.winner!.hash));
+  }
   const byPath = new Map<string, Head[]>();
   for (const h of accepted) {
     const r = h.rec;
@@ -417,7 +423,7 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
     const prev = view.get(c.path);
     if (!prev || compareHeads(head, { origin: prev.origin, vector: [], content: prev }) > 0) view.set(c.path, { path: c.path, ...head.content!, vector: [], origin: head.origin, virtual: true });
   }
-  return { policy, accepted, heads, conflicts, view, forks, usable, versions: byPath, named, byExact };
+  return { policy, accepted, heads, conflicts, view, forks, usable, versions: byPath, named, winners, byExact };
 }
 
 /** The heads of one path from all its accepted versions (SPEC 5.3). */
@@ -459,6 +465,9 @@ export function addData(f: Folder, st: State, h: Held): boolean {
   const head: Head = { held: h, origin: { replicaId: r.replicaId, epoch: r.epoch, counter: r.counter, hash: h.hash }, vector: r.vector!, ...(r.kind === "delete" ? {} : { content: contentOf(r)! }) };
   const versions = [...(st.versions.get(path) ?? []), head];
   const key = exactKey(r, h.hash);
+  // an accepted resolve already names it (as a parent or its winner): that resolve's path - maybe another one, a
+  // record out of order or a hostile one - reads it once it is here, so the whole state is computed
+  if (st.named.has(key) || st.winners.has(key)) return false;
   st.byExact.set(key, h); // a resolve already accepted may name it as a parent: its path reads it from here
   const hs = headsOf(versions, st.named, st.byExact, (x) => st.forks.has(actorKey(x)));
   const s = settle(f, path, hs);
@@ -491,6 +500,7 @@ export function stateDiff(a: State, b: State): string | undefined {
   const keys = (x: Map<string, unknown> | Set<string>) => [...x.keys()].sort().join();
   if (keys(a.byExact) !== keys(b.byExact)) return "byExact";
   if (keys(a.named) !== keys(b.named)) return "named";
+  if (keys(a.winners) !== keys(b.winners)) return "winners";
   const vs = (x: Map<string, Head[]>) => [...x].map(([p, hs]) => `${p}=${hs.map((h) => exactKey(h.origin, h.origin.hash) + (h.held ? hex(h.held.hash) : "")).sort().join("+")}`).sort().join("|");
   if (vs(a.versions) !== vs(b.versions)) return "versions";
   return undefined;
