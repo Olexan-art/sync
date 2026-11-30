@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.1 - unreleased
+## 0.6.1 - 2026-11-30
 
 - **A mass change confirmed for one pass**: `sync({ confirmMass: true })` (and `SyncLink.syncNow({ confirmMass })`)
   records a mass delete or change the person confirmed, for that pass only; the next one pauses again. Before, only
