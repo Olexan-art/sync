@@ -60,6 +60,12 @@ export interface FolderOptions {
    * path keeps only that first version: the in-between ones of someone typing on another computer are not kept. Off by
    * default (0): every replaced version is kept, as the guarantee says; an editor app may turn it on (60 000). */
   trashBurstMs?: number;
+  /**
+   * 0.6.2: paths held for now - an app that keeps a file in step another way for a while (two editors joined live) holds
+   * it: a held path's local changes are not recorded and the network's versions are not written to it; both wait in
+   * place and go on at the first pass after it is released (`skipped` says "held"). Asked again on every pass.
+   */
+  hold?: (path: string) => boolean;
   /** Gets a chunk from elsewhere (the transport) when neither the folder nor the trash has it. */
   fetch?: (sha256: Uint8Array) => Promise<Uint8Array | undefined>;
   fs?: DiskFs;
@@ -761,7 +767,10 @@ export class SyncFolder {
 
   private async record(disk: Map<string, DiskEntry>, report: SyncReport, confirmMass = false) {
     const paths = [...new Set([...disk.keys(), ...this.index.keys()])];
-    const changed = paths.filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
+    const differs = paths.filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
+    // 0.6.2: a held path's change waits, unrecorded, until it is released
+    const changed = this.o.hold ? differs.filter((p) => !this.o.hold!(p)) : differs;
+    if (changed.length < differs.length) for (const p of differs) if (!changed.includes(p)) report.skipped.push({ path: p, reason: "held (recorded when released)" });
     // stat-only changes (a touch, a move of the same bytes in place): keep the fresh stat
     for (const p of paths) {
       const d = disk.get(p);
@@ -886,6 +895,11 @@ export class SyncFolder {
         continue;
       }
       if (this.ignore.ignored(p, (v ?? i)?.type === "dir")) continue;
+      // 0.6.2: nothing is written to a held path; the network's version waits for its release
+      if (this.o.hold?.(p)) {
+        if (v && keyOf(v) !== keyOf(i)) report.skipped.push({ path: p, reason: "held (applied when released)" });
+        continue;
+      }
       if (keyOf(d) !== keyOf(i)) {
         // a local change not recorded (no right to write, receive mode, or unstable): untouched - unless, in receive
         // mode, the network changed the path too: then the local file steps aside as a local-only copy (PLAN.md 7.6)

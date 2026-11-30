@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased (0.6.2)
+
+- **`hold`** (`FolderOptions`, also in `syncFolder` and `accept`): `hold: (path) => boolean`, asked on every pass. A held
+  path's local changes are not recorded and the network's versions are not written to it; both wait in place and go on
+  at the first pass after its release (`skipped` says "held"). For an app that keeps one file in step another way for a
+  while - two editors joined live - so that the file sync does not race it; when both sides end with the same bytes,
+  no conflict copy is made. Nothing on the wire changes.
+
 ## 0.6.1 - 2026-11-30
 
 - **A mass change confirmed for one pass**: `sync({ confirmMass: true })` (and `SyncLink.syncNow({ confirmMass })`)
