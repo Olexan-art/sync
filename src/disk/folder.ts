@@ -398,6 +398,7 @@ export class SyncFolder {
         if (keyOf(view.get(p)) === keyOf(d)) continue;
         const rec = this.replica.write(p, contentOf(d), { basis: every(p) });
         this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
+      this.notePlaces(join(this.root, p), d.chunks);
         out.push(p);
       }
       for (const p of paths.filter((x) => !disk.has(x)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
@@ -495,21 +496,38 @@ export class SyncFolder {
 
   private async syncNow(o: { full?: boolean; paths?: readonly string[] }): Promise<SyncReport> {
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+    // SYNC_TIMING=1: how long each phase of a pass took (for measuring large folders)
+    const t = process.env.SYNC_TIMING === "1" ? { at: performance.now(), out: [] as string[] } : undefined;
+    const lap = (name: string) => {
+      if (!t) return;
+      const now = performance.now();
+      t.out.push(`${name} ${(now - t.at).toFixed(0)}`);
+      t.at = now;
+    };
     await this.checkRoot();
     this.ignore = await this.loadIgnore();
     const disk = o.paths && !o.full ? await this.scanPaths(report, o.paths) : await this.scan(report, o.full);
+    lap("scan");
     await this.record(disk, report);
+    lap("record");
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
     // replica in `receive` mode announces nothing, a resolution neither)
     if (this.replica.canWrite() && this.mode !== "receive") this.replica.resolveConflicts();
+    lap("resolve");
     await this.persistNow();
+    lap("persist");
     if (this.mode !== "send") await this.apply(disk, report); // `send`: nothing of the others is written here
+    lap("apply");
     await this.syncDirs();
     await this.writeIndex();
+    lap("index");
     await this.writeTrash();
-    this.places = undefined;
+    if (t) console.log(`pass ms: ${t.out.join(", ")}`);
     return report;
   }
+
+  /** A state entry brought into the index, with the index entry it was brought into (apply skips the pair). */
+  private readonly synced = new WeakMap<Entry, DiskEntry>();
 
   /** The index and the trash list are written only when they changed: an idle pass over 100 000 files writes nothing. */
   private async writeIndex() {
@@ -685,7 +703,8 @@ export class SyncFolder {
       try {
         st0 = await fh.stat();
         let pending = Buffer.alloc(0);
-        const block = Buffer.alloc(1024 * 1024);
+        // sized to the file (64 KiB to 1 MiB) and not zeroed: a first scan of 100 000 small files used to zero 100 GB
+        const block = Buffer.allocUnsafe(Math.min(1024 * 1024, Math.max(64 * 1024, st0.size + 1)));
         for (;;) {
           const n = await fh.read(block, size);
           if (n <= 0) break;
@@ -763,6 +782,7 @@ export class SyncFolder {
       }
       const rec = this.replica.write(p, contentOf(d), { basis: this.basisFor(p, i) });
       this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
+      this.notePlaces(join(this.root, p), d.chunks);
       report.recorded.push(p);
     }
     for (const p of deletes) {
@@ -796,17 +816,41 @@ export class SyncFolder {
   private async apply(disk: Map<string, DiskEntry>, report: SyncReport) {
     const view = this.replica.view();
     const platform = this.o.platform ?? process.platform;
+    // 0.6: only the paths where something differs go on - the state, the index and the disk agree on almost every path
+    // of a large folder, and a pass that applies one record must not walk 100 000 of them. A state entry already
+    // brought into the index (its vector written there) is remembered with that index entry and skipped at once.
+    const paths: string[] = [];
+    const look = (p: string) => {
+      const v = view.get(p);
+      const i = this.index.get(p);
+      const d = disk.get(p);
+      if (v && i && this.synced.get(v) === i && (d === i || keyOf(d) === keyOf(i))) return;
+      if (!v && !i) return;
+      paths.push(p);
+    };
+    for (const p of view.keys()) look(p);
+    for (const p of this.index.keys()) if (!view.has(p)) look(p);
+    // on a case-insensitive disk, the name already on the disk keeps it; among new ones, the first in sorted order -
+    // decided among the names that differ only in case, for the paths going on
     const taken = new Map<string, string>();
-    // on a case-insensitive disk, the name already on the disk keeps it; among new ones, the first in sorted order
-    for (const p of [...view.keys()].sort((x, y) => Number(disk.has(y)) - Number(disk.has(x)) || (x < y ? -1 : x > y ? 1 : 0))) {
-      const k = caseKey(p);
-      if (this.caseInsensitive && taken.has(k) && taken.get(k) !== p) continue;
-      taken.set(k, p);
+    if (this.caseInsensitive && paths.length) {
+      const wanted = new Set(paths.map(caseKey));
+      const groups = new Map<string, string[]>();
+      for (const p of view.keys()) {
+        const k = caseKey(p);
+        if (!wanted.has(k)) continue;
+        const g = groups.get(k);
+        if (g) g.push(p);
+        else groups.set(k, [p]);
+      }
+      for (const [k, g] of groups) taken.set(k, g.sort((x, y) => Number(disk.has(y)) - Number(disk.has(x)) || (x < y ? -1 : x > y ? 1 : 0))[0]!);
     }
-    const paths = [...new Set([...view.keys(), ...this.index.keys()])];
     const ups = paths.filter((p) => view.has(p)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
     const downs = paths.filter((p) => !view.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
-    this.places = undefined;
+    // 0.6: new files (nothing at their path) are written up to 8 at a time - each has its own .part, none touches the
+    // journal or the trash, so their fsyncs overlap; replaces and deletes stay one by one
+    const writing = new Set<Promise<void>>();
+    const fail = (p: string) => (e: unknown) => void report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
     for (const p of [...downs, ...ups]) {
       const v = view.get(p);
       const i = this.index.get(p);
@@ -836,7 +880,13 @@ export class SyncFolder {
         continue;
       }
       if (keyOf(v) === keyOf(i)) {
-        if (v && i) i.vector = toHexRefs(v.vector);
+        if (v && i) {
+          // the same content, perhaps a newer vector (a resolve, the same bytes written elsewhere): into the index
+          const vector = toHexRefs(v.vector);
+          const e = sameRefs(vector, i.vector) ? i : { ...i, vector };
+          if (e !== i) this.index.set(p, e);
+          this.synced.set(v, e);
+        }
         continue;
       }
       const why = v ? cannotCreate(p, platform) : undefined;
@@ -864,13 +914,20 @@ export class SyncFolder {
           await this.fs.mkdir(join(this.root, p));
           this.unsynced(join(this.root, p));
           const st = await this.fs.lstat(join(this.root, p));
-          this.index.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) });
+          const entry: DiskEntry = { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) };
+          this.index.set(p, entry);
+          this.synced.set(v, entry);
           report.applied.push(p);
+        } else if (!d) {
+          const t: Promise<void> = this.materialize(p, v, undefined, report).catch(fail(p)).finally(() => writing.delete(t));
+          writing.add(t);
+          if (writing.size >= PARALLEL_WRITES) await Promise.race(writing);
         } else await this.materialize(p, v, d, report);
       } catch (e) {
-        report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+        fail(p)(e);
       }
     }
+    await Promise.all(writing);
   }
 
   private rootReal?: string;
@@ -910,6 +967,7 @@ export class SyncFolder {
     await this.journal({ id, op: "trash", target: p, trash });
     await this.fs.rename(abs, join(this.root, trash));
     this.trash.push({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
+    this.notePlaces(join(this.root, trash), i.chunks);
     await this.journalDone(id);
     this.index.delete(p);
     report.trashed.push(p);
@@ -1006,6 +1064,7 @@ export class SyncFolder {
         return;
       }
       this.trash.push({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
+      this.notePlaces(join(this.root, trash), d.chunks);
     }
     try {
       await this.inside(dir);
@@ -1029,7 +1088,10 @@ export class SyncFolder {
     } else this.unsynced(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
-    this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) });
+    const entry: DiskEntry = { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) };
+    this.index.set(p, entry);
+    this.synced.set(v, entry); // in step: the next pass skips it
+    this.notePlaces(abs, entry.chunks);
     report.applied.push(p);
   }
 
@@ -1066,8 +1128,25 @@ export class SyncFolder {
 
   private places?: Map<string, { file: string; at: number; len: number }[]>;
   /** Where a chunk sits (files of the folder, then the trash), from a map built once and dropped when things move. */
+  private placesCount = 0;
+  /** 0.6: the map is kept across passes and told of every file written or moved to the trash (a pass that brings one
+   * file must not rebuild it for 100 000). A place that went stale costs nothing: every chunk read from one is checked
+   * by its SHA-256 and the next place tried. Built again once the stale ones could outnumber the real ones. */
+  private notePlaces(file: string, chunks: [number, string][]) {
+    if (!this.places) return;
+    let at = 0;
+    for (const [len, s] of chunks) {
+      const list = this.places.get(s);
+      if (list) list.push({ file, at, len });
+      else this.places.set(s, [{ file, at, len }]);
+      at += len;
+      this.placesCount++;
+    }
+    if (this.placesCount > 2 * (this.index.size + this.trash.length) + 1000) this.places = undefined;
+  }
   private placesOf(w: string): { file: string; at: number; len: number }[] {
     if (!this.places) {
+      this.placesCount = 0;
       const m = new Map<string, { file: string; at: number; len: number }[]>();
       const add = (file: string, chunks: [number, string][]) => {
         let at = 0;
@@ -1080,6 +1159,7 @@ export class SyncFolder {
       };
       for (const [p, e] of this.index) add(join(this.root, p), e.chunks);
       for (const t of this.trash) add(join(this.root, t.trash), t.chunks);
+      for (const l of m.values()) this.placesCount += l.length;
       this.places = m;
     }
     return this.places.get(w) ?? [];
@@ -1165,6 +1245,11 @@ export class SyncFolder {
 }
 
 const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
+
+const sameRefs = (a: readonly HexRef[], b: readonly HexRef[]) => a.length === b.length && a.every((x, k) => x[0] === b[k]![0] && x[1] === b[k]![1] && x[2] === b[k]![2]);
+
+/** How many new files are written at once. */
+const PARALLEL_WRITES = 8;
 
 /** A Map that knows whether it changed since it was last written. */
 class DirtyMap<K, V> extends Map<K, V> {

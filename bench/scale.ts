@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RIGHTS } from "../src/record.js";
 import { SyncFolder } from "../src/disk/folder.js";
+import { Replica } from "../src/replica.js";
 
 const N = Number(process.argv.find((a) => /^\d+$/.test(a)) ?? 10_000);
 const meshId = new TextEncoder().encode("bench");
@@ -40,9 +41,16 @@ const a = await SyncFolder.create(da, { meshId, fetch: (s) => ref.b!.localChunk(
 ref.a = a;
 const first = await step("a: first scan, record", () => a.sync());
 console.log(`   recorded ${first.recorded.length}`);
+if (process.env.BENCH_STOP === "scan") {
+  await a.close();
+  await fsp.rm(root, { recursive: true, force: true });
+  process.exit(0);
+}
 await step("a: unchanged rescan", () => a.sync());
 await fsp.writeFile(join(da, "dir7", "note-7.md"), "edited");
 await step("a: one edit", () => a.sync());
+await fsp.writeFile(join(da, "dir8", "note-8.md"), "edited, by path");
+await step("a: one edit, by path (a watcher)", () => a.sync({ paths: ["dir8/note-8.md"] }));
 const quarter = Math.floor(N / 4);
 for (let i = 0; i < quarter; i++) await fsp.writeFile(join(da, `dir${i % 100}`, `note-${i}.md`), `edited ${i}`);
 await step(`a: ${quarter} existing files edited at once`, () => a.sync());
@@ -58,8 +66,11 @@ const applied = await step("b: apply (write every file)", () => b.sync());
 console.log(`   applied ${applied.applied.length}`);
 await fsp.writeFile(join(da, "dir9", "note-9.md"), "edited again");
 await step("a: one more edit", () => a.sync());
+console.log("   counts before receive", JSON.stringify(Replica.counts));
 await step("b: receive it", () => b.receive(a.replica.records(), a.replica.stubs()));
-await step("b: apply it", () => b.sync());
+console.log("   counts after receive", JSON.stringify(Replica.counts));
+await step("b: apply it, no scan (paths: [])", () => b.sync({ paths: [] }));
+await step("b: idle full rescan", () => b.sync());
 await a.close();
 await b.close();
 await fsp.rm(root, { recursive: true, force: true });

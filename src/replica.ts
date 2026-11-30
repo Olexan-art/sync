@@ -239,10 +239,41 @@ export class Replica {
       return fn();
     } finally {
       this.frozen--;
-      if (!this.frozen) this.cache = undefined;
+      if (!this.frozen) this.settleBatch();
     }
   }
   private frozen = 0;
+  /** This replica's own records of the batch, in the order written, not yet in the state. */
+  private batchHeld: Stored[] = [];
+
+  /** 0.6: the batch's own puts and deletes go into the state in place, one after another (each the next counter of
+   * this actor - the "tail" of one is the next one of the batch); anything else, or any that touches more than its own
+   * path, computes the state whole, as before. */
+  private settleBatch() {
+    const list = this.batchHeld;
+    this.batchHeld = [];
+    if (!this.cache || !list.length) return;
+    const a = actorKey(this.actor);
+    const fast = !this.linkTargets.has(a) && list.every((s) => (s.rec.kind === "put" || s.rec.kind === "delete") && this.leavesOf(refKey(s.rec)).size === 1);
+    if (fast) {
+      for (const s of list) {
+        if (!addData(this.folder, this.cache, s)) {
+          this.cache = undefined;
+          return;
+        }
+        const k = actorKey(s.rec);
+        if (s.rec.counter > (this.acceptedMax.get(k) ?? 0)) this.acceptedMax.set(k, s.rec.counter);
+        Replica.counts.fast++;
+      }
+      this.byPath = undefined;
+      if (process.env.SYNC_CHECK_STATE === "1") {
+        const diff = stateDiff(this.cache, computeState(this.folder, [...this.store.values()].flat(), this.evidence()));
+        if (diff) throw new Error(`incremental state differs from computeState after a batch of ${list.length}: ${diff}`);
+      }
+      return;
+    }
+    this.cache = undefined;
+  }
 
   // ---------- local records ----------
 
@@ -514,7 +545,10 @@ export class Replica {
     if (s.rec.kind === "close") this.linkTargets.add(actorKey({ replicaId: s.rec.subject ?? s.rec.replicaId, epoch: s.rec.subjectEpoch! }));
     const own = equalBytes(s.rec.replicaId, this.key.replicaId);
     // inside a batch only this replica's own records arrive here (author); the state is recomputed when it ends
-    if (this.frozen && own && (s.rec.kind === "put" || s.rec.kind === "delete" || s.rec.kind === "close")) return true;
+    if (this.frozen && own && (s.rec.kind === "put" || s.rec.kind === "delete" || s.rec.kind === "close")) {
+      this.batchHeld.push(s);
+      return true;
+    }
     // 0.6: the next put or delete of an actor, touching only its own path, updates the state in place
     if (this.cache && this.nextOnly(s) && addData(this.folder, this.cache, s)) {
       this.byPath = undefined;
@@ -528,6 +562,7 @@ export class Replica {
       return true;
     }
     this.cache = undefined;
+    this.batchHeld = []; // the next state is computed with them
     return true;
   }
 
@@ -572,6 +607,7 @@ export class Replica {
       this.stubStore.set(k, m);
       this.heldCounter(actorKey(id), id.counter);
       this.cache = undefined;
+      this.batchHeld = [];
       fresh++;
     }
     return fresh;
