@@ -16,6 +16,7 @@ import { fromHex, hex } from "../enc.js";
 import { decodeHeader } from "../batch.js";
 import { decodeLog, encodeItem, type LogItem } from "../disk/log.js";
 import { SyncFolder, type FolderMode, type SyncReport } from "../disk/folder.js";
+import { watchFolder, type FolderWatcher, type WatchOptions } from "../disk/watch.js";
 import { RIGHTS } from "../record.js";
 import { actorKey } from "../vector.js";
 import { SyncError } from "../replica.js";
@@ -47,6 +48,9 @@ export interface LinkOptions {
   with?: WithPolicy;
   /** A name for the folder shown to the members it is offered to. */
   label?: string;
+  /** 0.6: watch the folder and sync what changes (debounced), with its options; without it, sync runs on `every`,
+   * on a poke and when asked. */
+  watch?: boolean | Omit<WatchOptions, "onChange">;
 }
 
 export type WithPolicy = Record<string, FolderMode | { mode: FolderMode; until?: number }>;
@@ -128,6 +132,7 @@ export class SyncLink {
     this.timer.unref?.();
     // a member that arrives is pulled from at once, not at the next poll
     if (typeof mesh.onMembers === "function") this.off = mesh.onMembers(() => void this.tick());
+    if (o.watch) this.watcher = watchFolder(folder, { ...(typeof o.watch === "object" ? o.watch : {}), ...(o.onError ? { onError: o.onError } : {}), onChange: (paths) => this.syncNow(paths ? { paths } : {}) });
     void this.tick();
   }
 
@@ -137,12 +142,15 @@ export class SyncLink {
     if (this.timer) clearInterval(this.timer);
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.off?.();
+    void this.watcher?.close();
     served.get(this.mesh)?.delete(this.folderHex);
   }
+  private watcher?: FolderWatcher;
 
   /** Stops the link and closes the folder. */
   async close(): Promise<void> {
     this.stop();
+    await this.watcher?.close();
     await this.busy;
     await this.folder.close();
   }
@@ -266,7 +274,8 @@ export class SyncLink {
       this.lastSync = Date.now();
       const first = await this.folder.sync(o);
       for (const dev of this.mesh.members().map((m) => m.dev)) await this.pullFrom(dev).catch(() => undefined);
-      const second = await this.folder.sync(o);
+      // the second pass applies what the pulls brought; with paths given, the disk was just looked at - no second scan
+      const second = await this.folder.sync(o.paths ? { paths: [] } : o);
       if (first.recorded.length || second.recorded.length) await this.pokeAll();
       return merge(first, second);
     });

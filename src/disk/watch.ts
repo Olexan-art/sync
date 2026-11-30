@@ -1,0 +1,146 @@
+// Stage 0.6: a watcher (PLAN.md 8). It only says which paths changed; the pass itself is sync({ paths }), so whatever a
+// watcher misses a full scan still finds (run one now and then, and at start).
+//   - events on sync's own paths (the state, the trash, a file being received) are dropped before the debounce: the
+//     pass's own writes must not start another pass for ever;
+//   - 1 s of quiet, at most 10 s, then one pass for everything that changed;
+//   - an event without a name, or too many paths at once, is a full scan;
+//   - a folder whose own entry changed only because something in it did (its mtime) is not walked again when that
+//     something is in the batch already;
+//   - when the system cannot watch (ENOSPC: Linux's inotify watches used up, EMFILE, a disk that does not support it) -
+//     at start or later, a new subfolder can use up the last watch - it falls back to a full scan every `fallbackMs`
+//     and says why.
+import { watch as fsWatch } from "node:fs";
+import { normalizePath, type SyncFolder } from "./folder.js";
+
+export interface WatchOptions {
+  /** Quiet time before a pass (ms, default 1000). */
+  debounceMs?: number;
+  /** A pass at least this often while changes keep coming (ms, default 10000). */
+  maxWaitMs?: number;
+  /** Without a working watcher: a full scan this often (ms, default 60000). */
+  fallbackMs?: number;
+  /** Over this many paths in one batch: a full scan instead (default 5000). */
+  maxPaths?: number;
+  /** What a batch does (default: `folder.sync({ paths })`; a link passes its own syncNow). `paths` undefined: a full
+   * scan. */
+  onChange?: (paths: string[] | undefined) => Promise<unknown>;
+  /** Told when the watcher cannot work and the fallback starts, and when a pass fails. */
+  onError?: (e: Error) => void;
+  /** For tests: the `fs.watch` to use. */
+  watch?: typeof fsWatch;
+}
+
+export interface FolderWatcher {
+  /** Whether a system watcher runs (false: the timed full scan does). */
+  readonly watching: boolean;
+  close(): Promise<void>;
+}
+
+/** Watches a synced folder and runs a pass for what changed. */
+export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWatcher {
+  const debounceMs = o.debounceMs ?? 1000;
+  const maxWaitMs = o.maxWaitMs ?? 10_000;
+  const fallbackMs = o.fallbackMs ?? 60_000;
+  const maxPaths = o.maxPaths ?? 5000;
+  const onChange = o.onChange ?? ((paths) => folder.sync(paths ? { paths } : {}));
+  const pending = new Set<string>();
+  let all = false;
+  let first = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let fallback: ReturnType<typeof setInterval> | undefined;
+  let running: Promise<unknown> = Promise.resolve();
+  let closed = false;
+  let w: ReturnType<typeof fsWatch> | undefined;
+  const state = { watching: false };
+
+  const run = () => {
+    timer = undefined;
+    if (closed || (!all && !pending.size)) return;
+    const paths = all || pending.size > maxPaths ? undefined : narrow([...pending], folder);
+    pending.clear();
+    all = false;
+    first = 0;
+    running = running.then(() => onChange(paths)).catch((e) => o.onError?.(e as Error));
+  };
+  const schedule = () => {
+    const now = Date.now();
+    if (!first) first = now;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(run, Math.max(0, Math.min(debounceMs, first + maxWaitMs - now)));
+    timer.unref?.();
+  };
+  const event = (name: string | Buffer | null) => {
+    if (closed) return;
+    if (name === null || name === undefined) {
+      all = true; // the system did not say what: look at everything
+      return schedule();
+    }
+    const p = normalizePath(String(name));
+    if (p === undefined || folder.isOwnPath(p)) return; // sync's own writes: never a pass
+    if (p === "") all = true;
+    else pending.add(p);
+    schedule();
+  };
+  const degrade = (e: unknown) => {
+    if (closed || fallback) return;
+    try {
+      w?.close();
+    } catch {
+      // already gone
+    }
+    w = undefined;
+    state.watching = false;
+    const code = (e as NodeJS.ErrnoException)?.code ?? "error";
+    const why =
+      code === "ENOSPC"
+        ? "the system ran out of file watches (Linux: raise fs.inotify.max_user_watches, e.g. sysctl fs.inotify.max_user_watches=524288)"
+        : code === "EMFILE"
+          ? "too many open files for a watcher (raise the open-file limit)"
+          : `the folder cannot be watched (${(e as Error)?.message ?? code})`;
+    o.onError?.(Object.assign(new Error(`watcher stopped: ${why}; a full scan runs every ${Math.round(fallbackMs / 1000)} s instead`), { code: `watch_${code}`, cause: e }));
+    fallback = setInterval(() => {
+      all = true;
+      run();
+    }, fallbackMs);
+    fallback.unref?.();
+    all = true; // whatever happened while it broke
+    schedule();
+  };
+
+  try {
+    w = (o.watch ?? fsWatch)(folder.root, { recursive: true, persistent: false }, (_type, name) => event(name));
+    w.on("error", degrade); // later too: a new subfolder can use up the last watch
+    state.watching = true;
+  } catch (e) {
+    degrade(e);
+  }
+
+  return {
+    get watching() {
+      return state.watching;
+    },
+    async close() {
+      closed = true;
+      if (timer) clearTimeout(timer);
+      if (fallback) clearInterval(fallback);
+      try {
+        w?.close();
+      } catch {
+        // already gone
+      }
+      await running;
+    },
+  };
+}
+
+/** A batch of event paths, without folders that only changed because something in them did: a folder the index knows as
+ * a folder, still a folder, with a path inside it in the batch, is not walked again (its children are looked at).
+ * A folder that is new, gone, or changed alone stays in, and is walked. */
+export function narrow(paths: string[], folder: { indexed(p: string): "file" | "dir" | undefined }): string[] {
+  const set = new Set(paths);
+  return paths.filter((p) => {
+    if (folder.indexed(p) !== "dir") return true;
+    for (const q of set) if (q !== p && q.startsWith(p + "/")) return false;
+    return true;
+  });
+}

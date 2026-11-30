@@ -18,7 +18,15 @@ Large folders (PLAN.md 13). Additions only: the format and the wire do not chang
   the way are added, a gone folder takes its subtree, a rename that only changes case is taken by the name the folder
   really holds. `.hromada-ignore` among the paths scans everything; `paths: []` only applies what came in. Paths are
   normalized (`\`, `./`, NFC); `..` and sync's own paths are refused. `normalizePath` is exported;
-  `SyncLink.syncNow({ paths })` passes them on.
+  `SyncLink.syncNow({ paths })` passes them on. A folder on the way that is gone, or is a file or a link now, is looked at itself. On a
+  case-sensitive disk no folder is listed; elsewhere each folder once per pass.
+- **A watcher**: `watchFolder(folder, o)`, or `linkFolder(folder, mesh, { watch: true })` - a change is synced (and
+  sent to the peers) without asking. 1 s of quiet, at most 10 s; events on sync's own paths are dropped before the
+  wait, so a pass's own writes never start another; an event without a name, or over 5 000 paths, is a full scan; a
+  folder whose entry changed only because a file in it did is not walked again (`narrow`). When the system cannot
+  watch - ENOSPC (Linux's `fs.inotify.max_user_watches`), EMFILE, at start or later when a new subfolder uses up the
+  last watch - it says why and falls back to a full scan every 60 s.
+- `SyncLink.syncNow({ paths })`: the second pass only applies what the pulls brought (`paths: []`), no second scan.
 
 ## 0.5.1 - 2026-11-30
 

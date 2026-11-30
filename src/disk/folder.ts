@@ -290,6 +290,16 @@ export class SyncFolder {
 
   // ---------- records on disk ----------
 
+  /** For a watcher: whether `p` is one of sync's own paths here (the state, the trash, a file being received) - never a
+   * change of the folder. */
+  isOwnPath(p: string): boolean {
+    return this.own(p);
+  }
+  /** What the index holds at `p` (as of the last pass). */
+  indexed(p: string): "file" | "dir" | undefined {
+    return this.index.get(p)?.type;
+  }
+
   /** Owners: gives `principal` rights (bits of RIGHTS), optionally until a time, and writes the grant to the log - in
    * turn with the passes, like every other change of the records. */
   grant(principal: string, rights: number, until?: number): Promise<void> {
@@ -592,6 +602,7 @@ export class SyncFolder {
       if (was?.type === "dir") for (const k of [...disk.keys()]) if (k.startsWith(p + "/")) disk.delete(k);
     };
     const queue = [...scopes];
+    const listed = new Map<string, string[]>();
     const done = new Set<string>();
     while (queue.length) {
       const p = queue.shift()!;
@@ -604,17 +615,26 @@ export class SyncFolder {
       for (let i = 1; i < segs.length && ok; i++) {
         const a = segs.slice(0, i).join("/");
         const st = await this.fs.lstat(join(this.root, a)).catch(() => undefined);
-        if (!st?.isDirectory() || st.isSymbolicLink() || this.ignore.ignored(a, true)) ok = false;
+        if (!st?.isDirectory() || st.isSymbolicLink()) {
+          // a folder on the way is gone, or is a file or a link now: that folder itself changed - look at it (it takes
+          // its subtree, this path with it)
+          ok = false;
+          if (!this.ignore.ignored(a, true)) queue.push(a);
+        } else if (this.ignore.ignored(a, true)) ok = false;
         else if (!disk.has(a)) await this.visit(disk, a, join(this.root, a), st, false, report);
       }
       if (!ok) continue;
       const name = segs[segs.length - 1]!;
       const parent = segs.slice(0, -1).join("/");
-      // the name as its folder holds it: on a disk that ignores case, lstat("Foo.md") also finds "foo.md"
-      const names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[]);
-      if (!names.includes(name)) {
-        for (const other of names) if (other.toLowerCase() === name.toLowerCase()) queue.push(parent ? `${parent}/${other}` : other);
-        continue; // gone (with its subtree), or only under another case
+      // the name as its folder holds it: on a disk that ignores case, lstat("Foo.md") also finds "foo.md" (one readdir
+      // per folder per pass; a case-sensitive disk needs none, lstat is exact there)
+      if (this.caseInsensitive) {
+        let names = listed.get(parent);
+        if (!names) listed.set(parent, (names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[])));
+        if (!names.includes(name)) {
+          for (const other of names) if (other.toLowerCase() === name.toLowerCase()) queue.push(parent ? `${parent}/${other}` : other);
+          continue; // gone (with its subtree), or only under another case
+        }
       }
       const st = await this.fs.lstat(join(this.root, p)).catch(() => undefined);
       if (!st) continue;
