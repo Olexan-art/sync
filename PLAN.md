@@ -251,6 +251,13 @@ removed from the mesh is cut off by hromada today. Duplicate device names in `wi
 - Benchmark goals: an unchanged rescan in seconds; a save on one machine visible on another on a LAN in under 2 s; a
   1 GiB folder rename moves 0 bytes of file data (index records are recpack-packed).
 - Disk limits: `minFreeBytes`, `maxTrashBytes`, `maxTempBytes`.
+- **Measured at 0.6** (bench/scale.ts, 100 000 files of 1-4 KB, Windows, NTFS): first scan 183 s, the disk most of it;
+  an unchanged full rescan 6-10 s (`lstat` of every file - a watcher is how a large folder is kept, the full scan is the
+  periodic check); one edit reported by path 0.9 s; one record received 0.65 s and applied 0.9 s (under the 2 s goal);
+  writing 100 000 files 275 s. **Memory budget: ~4.2 KB per file, ~420 MB for 100 000** (bench/heap.ts; ~40-100 MB for
+  10 000-25 000). Left for 0.6.x: per pass, a few walks over every path (~0.5 s at 100 000) and `index.json` written
+  whole (~0.4 s); then memory - one object per path instead of a record, a head and an entry each, records decoded
+  lazily - toward 2-3 KB per file.
 
 ## 14. Transparency
 
@@ -357,6 +364,18 @@ the invitations checked to fail its test when removed.
 Left: the principal stays the replica key (section 4); offers wait in memory (a restarted owner offers again to the
 members `with` names); `until` for writing is enforced when an owner calls `expireGrants` (no timer yet); the status,
 `explain` and CLI of sections 14-15 (0.7).
+
+## 18d. What 0.6 delivered, and what it left
+
+Delivered: large folders - a first scan linear in the folder (one state per recording pass, held prefixes and seen
+counters kept as records arrive, all audit paths of a batch at once), the state updated in place for the next put or
+delete of an actor (received or its own) and checked against the whole computation in every fuzz world, `apply` over
+the paths where something differs, chunk places kept across passes, new files written 8 at a time, idle passes that
+write nothing; `sync({ paths })`; a watcher (`watchFolder`, a link's `watch`) with a fallback when the system cannot
+watch; memory shared where values repeat; the measurements of section 13.
+
+Left: the per-pass walks and the whole `index.json` (section 13); memory toward 2-3 KB per file; the hashing worker of
+section 8 (hashing is not where the time goes - the disk is).
 
 ## 19. Not in v1
 

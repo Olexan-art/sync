@@ -35,6 +35,20 @@ Large folders (PLAN.md 13). Additions only: the format and the wire do not chang
   after) computes the state whole as before. `SYNC_CHECK_STATE=1` checks every in-place update against the whole
   computation; the fuzz runs with it on (800 worlds x 200 steps: 41 662 updates, no difference), and every condition
   was checked to matter - removed, the check fails - except one that another condition also covers.
+- **Applying is proportional to what changed**: `apply` goes only over the paths where the state, the index or the disk
+  differ (a state entry brought into the index is remembered with it); the map of where each chunk sits is kept across
+  passes and told of every file written (a stale place is harmless - every chunk read is checked by its SHA-256). One
+  record received and applied at 100 000 files: 3.4 s -> 0.9 s.
+- **A pass's own puts and deletes** go into the state in place too, one after another, instead of computing it whole.
+- **New files are written 8 at a time** (each has its own `.part`, none touches the journal or the trash): writing
+  4 000 files 13 s -> 5 s.
+- **Hashing** reads into a buffer sized to the file, not a zeroed MiB per file: a first scan of 20 000 files 22 s -> 10 s.
+- **Memory**: replica ids, epochs, a batch's header and signature shared; a proof's path in one array; repeated hex ids
+  and a one-chunk file's hash as one string; no rehash of every record on each persist. ~4.2 KB per file (bench/heap.ts).
+- `SYNC_TIMING=1` prints how long each phase of a pass took. `bench/scale.ts` (100 000 files, see PLAN.md 13) and
+  `bench/heap.ts`.
+- Fixed on the way: an index entry whose vector a pass refreshed was not marked changed (since the idle-write change of
+  this release; nothing was lost - the next edit's basis takes the accepted versions too).
 - Watcher: `narrow` in one pass over the batch; a link's `watch.onError` wins over its `onError`; a full scan in the
   fallback never queues behind a slow one.
 

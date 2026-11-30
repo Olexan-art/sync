@@ -18,8 +18,9 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## Status
 
-Version 0.5: real folders kept in step between the members of a hromada mesh, with the modes `both`, `send` and
-`receive`, invitations and guests with `until`. A CLI, `status` and `explain` come next
+Version 0.6: real folders kept in step between the members of a hromada mesh, with the modes `both`, `send` and
+`receive`, invitations, guests with `until`, a watcher and folders of 100 000 files. A CLI, `status` and `explain`
+come next
 ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
 ## What the engine guarantees
@@ -37,7 +38,7 @@ Version 0.5: real folders kept in step between the members of a hromada mesh, wi
 
 ## How it was tested
 
-- 108 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 125 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -51,9 +52,20 @@ Version 0.5: real folders kept in step between the members of a hromada mesh, wi
 - **Modes and invitations** (0.5): `receive` and `send` on real folders, `override` and `revert`; an offer nobody
   accepted, a device that knows the folder id but was not invited, a guest past `until`, `with` limiting whom a
   replica serves - each guard checked the same way.
+- **Large folders** (0.6): `bench/scale.ts` and `bench/heap.ts` measure them; the state updated in place is checked
+  against computing it whole in every fuzz world (`SYNC_CHECK_STATE`).
+
+| 100 000 files (1-4 KB, Windows, NTFS) | |
+|---|---|
+| first scan and record | 183 s (the disk: 170 s of it) |
+| an unchanged full rescan | 6-10 s (`lstat` of every file) |
+| one edit reported by path (a watcher) | 0.9 s |
+| one record received, then applied | 0.65 s + 0.9 s |
+| writing all 100 000 files on a second machine | 275 s |
+| memory | ~4.2 KB per file (~420 MB for 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 108 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 125 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
