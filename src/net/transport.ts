@@ -269,7 +269,7 @@ export class SyncLink {
   }
 
   /** Scans the folder, tells the peers, takes what they have, applies it. */
-  syncNow(o: { paths?: readonly string[] } = {}): Promise<SyncReport> {
+  syncNow(o: { paths?: readonly string[]; confirmMass?: boolean } = {}): Promise<SyncReport> {
     return this.seq(async () => {
       this.lastSync = Date.now();
       const first = await this.folder.sync(o);

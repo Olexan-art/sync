@@ -2,6 +2,9 @@
 
 ## 0.6.1 - unreleased
 
+- **A mass change confirmed for one pass**: `sync({ confirmMass: true })` (and `SyncLink.syncNow({ confirmMass })`)
+  records a mass delete or change the person confirmed, for that pass only; the next one pauses again. Before, only
+  `FolderOptions.confirmMass` existed, for the folder's whole life.
 - **`trashBurstMs`** (`FolderOptions`, also in `syncFolder` and `accept`): an app where people type into synced files
   (a notes editor) can keep the trash from filling with every save of someone typing on another computer. A file the
   network replaces again within that long of the version already kept in the trash keeps only the version from before

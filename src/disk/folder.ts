@@ -500,7 +500,7 @@ export class SyncFolder {
    * times say (an integrity pass: run it now and then, PLAN.md 8). `paths` (0.6): look only at these paths (and, for a
    * folder, everything in it) - what a watcher or an editor says changed; the rest of the folder is taken as the index
    * has it. `paths: []` only applies what came from the network. A change of `.hromada-ignore` scans everything. */
-  sync(o: { full?: boolean; paths?: readonly string[] } = {}): Promise<SyncReport> {
+  sync(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean } = {}): Promise<SyncReport> {
     return this.exclusive(() => this.syncNow(o));
   }
 
@@ -516,7 +516,7 @@ export class SyncFolder {
       }
   }
 
-  private async syncNow(o: { full?: boolean; paths?: readonly string[] }): Promise<SyncReport> {
+  private async syncNow(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean }): Promise<SyncReport> {
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
     // SYNC_TIMING=1: how long each phase of a pass took (for measuring large folders)
     const t = process.env.SYNC_TIMING === "1" ? { at: performance.now(), out: [] as string[] } : undefined;
@@ -530,7 +530,7 @@ export class SyncFolder {
     this.ignore = await this.loadIgnore();
     const disk = o.paths && !o.full ? await this.scanPaths(report, o.paths) : await this.scan(report, o.full);
     lap("scan");
-    await this.record(disk, report);
+    await this.record(disk, report, o.confirmMass);
     lap("record");
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
     // replica in `receive` mode announces nothing, a resolution neither)
@@ -759,7 +759,7 @@ export class SyncFolder {
 
   // ---------- local changes into records ----------
 
-  private async record(disk: Map<string, DiskEntry>, report: SyncReport) {
+  private async record(disk: Map<string, DiskEntry>, report: SyncReport, confirmMass = false) {
     const paths = [...new Set([...disk.keys(), ...this.index.keys()])];
     const changed = paths.filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
     // stat-only changes (a touch, a move of the same bytes in place): keep the fresh stat
@@ -778,7 +778,7 @@ export class SyncFolder {
     const deleted = changed.filter((p) => this.index.get(p)?.type === "file" && !disk.has(p)).length;
     const modified = changed.filter((p) => this.index.get(p)?.type === "file" && disk.get(p)?.type === "file").length;
     const { ratio, min } = this.o.mass ?? { ratio: 0.5, min: 100 };
-    if (!this.o.confirmMass && ((deleted > min && deleted > ratio * synced) || (modified > min && modified > ratio * synced))) {
+    if (!this.o.confirmMass && !confirmMass && ((deleted > min && deleted > ratio * synced) || (modified > min && modified > ratio * synced))) {
       throw new SyncError("mass_change", `${deleted} files deleted and ${modified} changed of ${synced}: paused until confirmed`);
     }
     if (!this.replica.canWrite()) {
