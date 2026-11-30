@@ -383,6 +383,7 @@ export class SyncFolder {
         out.push(p);
       }
       await this.persistNow();
+      await this.syncDirs();
       await this.writeJson("index.json", Object.fromEntries(this.index));
       return out;
     });
@@ -478,10 +479,19 @@ export class SyncFolder {
     if (this.replica.canWrite() && this.mode !== "receive") this.replica.resolveConflicts();
     await this.persistNow();
     if (this.mode !== "send") await this.apply(disk, report); // `send`: nothing of the others is written here
+    await this.syncDirs();
     await this.writeJson("index.json", Object.fromEntries(this.index));
     await this.writeJson("trash.json", this.trash);
     this.places = undefined;
     return report;
+  }
+
+  /** Folders that received new files this pass: each made durable once, before the index names those files (a file
+   * the index names but a power cut lost would otherwise look deleted here). */
+  private readonly unsyncedDirs = new Set<string>();
+  private async syncDirs() {
+    for (const d of this.unsyncedDirs) await this.fs.syncDir(d);
+    this.unsyncedDirs.clear();
   }
 
   private text(rel: string): Promise<string> {
@@ -610,9 +620,17 @@ export class SyncFolder {
       for (const p of changed) report.skipped.push({ path: p, reason: "a local change this replica may not write (kept here only)" });
       return;
     }
+    // a conflict on a changed path is recorded first, all at once (write and remove would each do it, one state
+    // computation per path); then the changes are recorded in one batch over that state (0.6: a first scan of N files
+    // computed the whole state N times)
+    this.replica.resolveConflicts(new Set(changed));
     const view = this.replica.view();
     const writes = changed.filter((p) => disk.has(p)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1));
     const deletes = changed.filter((p) => !disk.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
+    this.replica.batch(() => this.recordAll(writes, deletes, disk, view, report));
+  }
+
+  private recordAll(writes: string[], deletes: string[], disk: Map<string, DiskEntry>, view: Map<string, Entry>, report: SyncReport) {
     for (const p of writes) {
       const d = disk.get(p)!;
       const i = this.index.get(p);
@@ -850,7 +868,9 @@ export class SyncFolder {
       }
       trash = await this.trashPath(p);
     }
-    await this.journal({ id, op: "replace", target: p, part: relOf(this.root, part), ...(trash ? { trash } : {}), sha256: want });
+    // the journal guards a replace (the old file moves to the trash first). A new file needs none: a crash before the
+    // rename leaves only a .part (written again next time), after it the file is there and the next scan knows it
+    if (trash) await this.journal({ id, op: "replace", target: p, part: relOf(this.root, part), trash, sha256: want });
     if (trash && d) {
       await this.fs.rename(abs, join(this.root, trash));
       const moved = await this.fs.lstat(join(this.root, trash));
@@ -881,8 +901,10 @@ export class SyncFolder {
       await this.fs.rm(part);
       throw e;
     }
-    await this.fs.syncDir(dir);
-    await this.journalDone(id);
+    if (trash) {
+      await this.fs.syncDir(dir);
+      await this.journalDone(id);
+    } else this.unsyncedDirs.add(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
     this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: v.chunks.map((c) => [c.len, hex(c.sha)]), vector: toHexRefs(v.vector) });

@@ -9,7 +9,7 @@ import {
   hex,
 } from "../src/enc.js";
 import { decodeRecord, encodeRecord, resolutionId, sortVRefs, sortVector, type Ref, type SyncRecord, type VRef } from "../src/record.js";
-import { inclusionPath, merkleRoot, verifyInclusion } from "../src/merkle.js";
+import { inclusionPath, inclusionPaths, merkleRoot, verifyInclusion } from "../src/merkle.js";
 import { decodeHeader, encodeHeader, proveRecord, replicaKey, signBatch, verifyBatch, verifyRecord } from "../src/batch.js";
 
 const code = (c: string) => (e: unknown) => e instanceof SyncFormatError && e.code === c;
@@ -310,4 +310,16 @@ test("records: limits - the last time a Date can show, list sizes, record size",
   assert.throws(() => decodeRecord(new Uint8Array(16 * 1024 * 1024 + 1)), code("too_long"));
   const many = Array.from({ length: 4097 }, (_, i) => vref(B, i + 1));
   assert.throws(() => encodeRecord({ kind: "prune", ...A, counter: 1, path: "x", parents: sortVRefs(many) }), code("too_long"));
+});
+
+test("0.6 merkle: inclusionPaths gives every leaf the same audit path as inclusionPath, and each verifies", () => {
+  for (let n = 1; n <= 70; n++) {
+    const leaves = Array.from({ length: n }, (_, i) => new TextEncoder().encode(`leaf ${i} of ${n}`));
+    const all = inclusionPaths(leaves);
+    const root = merkleRoot(leaves);
+    for (let m = 0; m < n; m++) {
+      assert.deepEqual(all[m], inclusionPath(leaves, m), `n=${n} m=${m}`);
+      assert.ok(verifyInclusion(leaves[m]!, m, n, all[m]!, root));
+    }
+  }
 });

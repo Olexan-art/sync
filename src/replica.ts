@@ -4,7 +4,7 @@
 // sit on top (PLAN.md section 2).
 import { createHash, randomBytes } from "node:crypto";
 import { equalBytes, hex } from "./enc.js";
-import { inclusionPath, leafHash } from "./merkle.js";
+import { inclusionPath, inclusionPaths, leafHash } from "./merkle.js";
 import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type RecordProof, type ReplicaKey, type SignedBatch, type Stub } from "./batch.js";
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
 import { compare } from "./vector.js";
@@ -192,22 +192,40 @@ export class Replica {
 
   /** How far this replica holds an actor without a gap (records and stubs). */
   heldPrefix(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
-    const prefix = actorKey(actor) + ":";
-    const cs = new Set<number>();
-    for (const k of this.store.keys()) if (k.startsWith(prefix)) cs.add(Number(k.slice(prefix.length)));
-    for (const k of this.stubStore.keys()) if (k.startsWith(prefix)) cs.add(Number(k.slice(prefix.length)));
-    let n = 0;
-    while (cs.has(n + 1)) n++;
-    return n;
+    return this.prefixes.get(actorKey(actor))?.n ?? 0;
+  }
+  /** Per actor: the counters held (records and stubs) and how far they run without a gap - kept as they arrive
+   * (nothing held is ever dropped), not found by walking every record for each record received. */
+  private readonly prefixes = new Map<string, { cs: Set<number>; n: number }>();
+  private heldCounter(actor: string, counter: number) {
+    let p = this.prefixes.get(actor);
+    if (!p) this.prefixes.set(actor, (p = { cs: new Set(), n: 0 }));
+    p.cs.add(counter);
+    while (p.cs.has(p.n + 1)) p.cs.delete(++p.n);
   }
 
-  /** The highest counter held of an actor (its high-water mark as this replica knows it). */
+  /** The highest counter held of an actor (its high-water mark as this replica knows it). Kept as records are held
+   * (records are never dropped from the store), not found by walking every record on each write. */
   seen(actor: { replicaId: Uint8Array; epoch: Uint8Array }): number {
-    let max = 0;
-    const prefix = actorKey(actor);
-    for (const [k, list] of this.store) if (k.startsWith(prefix + ":")) for (const s of list) max = Math.max(max, s.rec.counter);
-    return max;
+    return this.seenMax.get(actorKey(actor)) ?? 0;
   }
+  private readonly seenMax = new Map<string, number>();
+
+  /** Runs `fn` (synchronous) with the state as it stood when it began: the records this replica authors inside do not
+   * make the next read compute the whole state again. For a pass that records many local changes at once (a first scan
+   * of a large folder): every read inside is about the rights of this replica and the heads of the path being written,
+   * which this replica's own new versions of *other* paths do not change. Anything received inside still invalidates. */
+  batch<T>(fn: () => T): T {
+    this.state();
+    this.frozen++;
+    try {
+      return fn();
+    } finally {
+      this.frozen--;
+      if (!this.frozen) this.cache = undefined;
+    }
+  }
+  private frozen = 0;
 
   // ---------- local records ----------
 
@@ -425,8 +443,9 @@ export class Replica {
       const key = equalBytes(first.replicaId, this.key.replicaId) ? this.key : this.retired.get(hex(first.replicaId));
       if (!key) throw new SyncError("no_key", "the key of an earlier identity is gone");
       const b = signBatch(key, { meshId: this.meshId, folderId: this.folder.folderId }, group.map((s) => s.rec));
+      const paths = inclusionPaths(b.records);
       group.forEach((s, k) => {
-        s.proof = { headerBytes: b.headerBytes, sig: b.sig, leafIndex: k, path: inclusionPath(b.records, k) };
+        s.proof = { headerBytes: b.headerBytes, sig: b.sig, leafIndex: k, path: paths[k]! };
       });
       out.push(b);
       i = j;
@@ -472,7 +491,11 @@ export class Replica {
     if (list) list.push(s);
     else this.store.set(k, [s]);
     this.known.add(hex(s.hash));
-    this.cache = undefined;
+    const a = actorKey(s.rec);
+    if (s.rec.counter > (this.seenMax.get(a) ?? 0)) this.seenMax.set(a, s.rec.counter);
+    this.heldCounter(a, s.rec.counter);
+    // inside a batch only this replica's own records arrive here (author); the state is recomputed when it ends
+    if (!this.frozen || !equalBytes(s.rec.replicaId, this.key.replicaId)) this.cache = undefined;
     return true;
   }
 
@@ -501,6 +524,7 @@ export class Replica {
       const m = this.stubStore.get(k) ?? new Map<string, Stub>();
       m.set(leaf, s);
       this.stubStore.set(k, m);
+      this.heldCounter(actorKey(id), id.counter);
       this.cache = undefined;
       fresh++;
     }

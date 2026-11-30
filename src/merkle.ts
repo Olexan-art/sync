@@ -45,6 +45,25 @@ export function inclusionPath(leaves: readonly Uint8Array[], m: number): Uint8Ar
   return path(leaves.map(leafHash), m);
 }
 
+/** Every leaf's audit path at once - the same as `inclusionPath(leaves, m)` for each m, in O(n log n) instead of
+ * O(n) per leaf (a batch of n records signed at once). */
+export function inclusionPaths(leaves: readonly Uint8Array[]): Uint8Array[][] {
+  const hs = leaves.map(leafHash);
+  const paths: Uint8Array[][] = hs.map(() => []);
+  // the root of hs[lo, hi); on the way, each leaf gets its sibling subtree's root at every level, from the leaf upwards
+  const build = (lo: number, hi: number): Uint8Array => {
+    if (hi - lo === 1) return hs[lo]!;
+    const k = split(hi - lo);
+    const l = build(lo, lo + k);
+    const r = build(lo + k, hi);
+    for (let i = lo; i < lo + k; i++) paths[i]!.push(r);
+    for (let i = lo + k; i < hi; i++) paths[i]!.push(l);
+    return nodeHash(l, r);
+  };
+  if (hs.length) build(0, hs.length);
+  return paths;
+}
+
 /** Checks that `leaf` is entry `index` of a tree of `size` entries with root `root` (RFC 9162 2.1.3.2). */
 export function verifyInclusion(leaf: Uint8Array, index: number, size: number, path: readonly Uint8Array[], root: Uint8Array): boolean {
   return verifyLeafHash(leafHash(leaf), index, size, path, root);
