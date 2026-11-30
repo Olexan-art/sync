@@ -35,7 +35,7 @@ writeFileSync(join(nasDir, "nas-notes.txt"), "kept on the NAS only");
 await nas.syncNow();
 rmSync(join(laptopDir, "report.txt"));
 await laptop.syncNow();
-await until(() => !existsSync(join(nasDir, "report.txt")));
+await until(() => nas.folder.trashed().some((t) => t.path === "report.txt")); // gone from the folder, kept in the trash
 console.log(`laptop sees nas-notes.txt: ${existsSync(join(laptopDir, "nas-notes.txt"))}`);
 console.log(`nas trash: ${nas.folder.trashed().map((t) => t.path).join(", ")}`);
 
