@@ -1,6 +1,6 @@
 {
   "name": "@hromada/sync",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "type": "module",
   "description": "Peer-to-peer folder sync as a Node.js library, over the hromada encrypted mesh: three folder modes, conflict copies that never lose data, a trash, a watcher, explain() for every decision.",
   "license": "Apache-2.0",
@@ -38,9 +38,11 @@
   },
   "scripts": {
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.test.json",
     "test": "node --import tsx --test test/*.test.ts",
-    "lint": "biome lint ."
+    "lint": "biome lint .",
+    "pack-check": "node scripts/pack-check.mjs"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.6",

@@ -23,4 +23,4 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
-      - run: npm pack --dry-run
+      - run: npm run pack-check # the tarball holds what package.json points to, and imports from a clean install

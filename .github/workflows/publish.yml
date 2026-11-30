@@ -58,6 +58,6 @@ jobs:
       - name: npm 11.5 or later (trusted publishing)
         run: npm install -g npm@11
       - run: npm ci
-      - run: npm pack --dry-run
+      - run: npm run pack-check # builds (prepack), packs, installs the tarball into an empty project and imports it
       - if: ${{ !inputs.dry_run }}
         run: npm publish --provenance --access public

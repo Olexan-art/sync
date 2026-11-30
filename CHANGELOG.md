@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.3 - 2026-11-30
+
+- **0.4.2 was published without its compiled code.** The tarball held the docs and examples but not `dist/`, so
+  `import "@hromada/sync"` failed after `npm install`. The publish workflow ran `npm publish` on a fresh checkout, and
+  the package had no `prepack` script to build it (0.4.1, published from a built folder, was complete). Now `prepack`
+  builds before every pack and publish, and `scripts/pack-check.mjs` - run in CI and before publishing - packs the
+  package, checks that every file `main`, `types` and `exports` point to is inside, installs the tarball into an
+  empty project and imports it. No change to the code or the wire.
+
 ## 0.4.2 - 2026-11-30
 
 Fixes from a review of the transport, each with a test that fails without it, and an example of all three libraries.
