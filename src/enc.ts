@@ -125,3 +125,31 @@ export function equalBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 export const hex = (b: Uint8Array): string => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("hex");
 export const fromHex = (s: string): Uint8Array => new Uint8Array(Buffer.from(s, "hex"));
+
+/** 0.6: one shared copy of a short value that repeats across records (a replica id, an epoch): 20 000 records of one
+ * actor hold one array, not 20 000. The values are never written to after decoding. Bounded: a peer sending records of
+ * many made-up actors only empties it. */
+const interned = new Map<string, Uint8Array>();
+export function intern(b: Uint8Array): Uint8Array {
+  const k = Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("latin1");
+  let v = interned.get(k);
+  if (!v) {
+    if (interned.size >= 4096) interned.clear();
+    v = b.slice();
+    interned.set(k, v);
+  }
+  return v;
+}
+
+/** A 32-byte hash as a 32-character key (half the size of its hex, and no hex to compute). */
+export const key32 = (b: Uint8Array): string => Buffer.from(b.buffer, b.byteOffset, b.byteLength).toString("latin1");
+
+/** One shared copy of a hex string that repeats across a folder (a replica id, an epoch in an index vector). Bounded. */
+const hexes = new Map<string, string>();
+export function internHex(s: string): string {
+  const v = hexes.get(s);
+  if (v !== undefined) return v;
+  if (hexes.size >= 4096) hexes.clear();
+  hexes.set(s, s);
+  return s;
+}

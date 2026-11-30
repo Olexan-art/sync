@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
 import { cdcCut } from "@hromada/recpack/archive";
-import { fromHex, hex } from "../enc.js";
+import { fromHex, hex, key32, internHex } from "../enc.js";
 import { replicaKey } from "../batch.js";
 import { checkPath, type Ref } from "../record.js";
 import { Replica, SyncError } from "../replica.js";
@@ -102,7 +102,9 @@ interface JournalBegin {
 const stateOf = (root: string, o: { stateDir?: string }) => (o.stateDir ? resolve(o.stateDir) : join(root, STATE_DIR));
 const STATE = (dir: string, f: string) => join(dir, f);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
-const toHexRefs = (v: readonly Ref[]): HexRef[] => v.map((r) => [hex(r.replicaId), hex(r.epoch), r.counter]);
+const toHexRefs = (v: readonly Ref[]): HexRef[] => v.map((r) => [internHex(hex(r.replicaId)), internHex(hex(r.epoch)), r.counter]);
+/** The chunk list of a file, sharing the file's own hash string when it is one chunk (most files). */
+const chunkList = (chunks: [number, string][], sha256: string): [number, string][] => (chunks.length === 1 && chunks[0]![1] === sha256 ? [[chunks[0]![0], sha256]] : chunks);
 const fromHexRefs = (v: readonly HexRef[]): Ref[] => v.map(([a, b, c]) => ({ replicaId: fromHex(a), epoch: fromHex(b), counter: c }));
 const keyOf = (e: { type: "file" | "dir"; size?: number; exec?: boolean; sha256?: string | Uint8Array } | undefined): string => {
   if (!e) return "none";
@@ -236,9 +238,18 @@ export class SyncFolder {
     const stubs = items.filter((x): x is Extract<LogItem, { kind: "stub" }> => x.kind === "stub").map((x) => x.stub);
     this.replica.receiveRecords(recs);
     this.replica.receiveStubs(stubs);
-    for (const r of recs) this.written.add(hex(sha(r.bytes)));
-    for (const s of stubs) this.written.add("stub:" + hex(s.leaf));
+    for (const r of recs) this.written.add(key32(sha(r.bytes)));
+    for (const s of stubs) this.written.add("s" + key32(s.leaf));
     this.index = new DirtyMap(Object.entries(await this.readJson<Record<string, DiskEntry>>("index.json", {})));
+    // JSON gives every occurrence its own string: share the repeated ones (the file's hash in its one chunk, the replica
+    // ids and epochs of the vectors)
+    for (const e of this.index.values()) {
+      if (e.sha256) e.chunks = chunkList(e.chunks, e.sha256);
+      for (const v of e.vector) {
+        v[0] = internHex(v[0]);
+        v[1] = internHex(v[1]);
+      }
+    }
     this.index.dirty = false;
     this.trash = await this.readJson<TrashItem[]>("trash.json", []);
     this.trashWritten = JSON.stringify(this.trash);
@@ -320,14 +331,14 @@ export class SyncFolder {
     this.replica.flush();
     const items: LogItem[] = [];
     for (const r of this.replica.records()) {
-      const k = hex(sha(r.bytes));
+      const k = key32(r.hash); // the replica keeps each record's hash: no hashing of every record on each persist
       if (!this.written.has(k)) {
         items.push({ kind: "record", ...r });
         this.written.add(k);
       }
     }
     for (const s of this.replica.stubs()) {
-      const k = "stub:" + hex(s.leaf);
+      const k = "s" + key32(s.leaf);
       if (!this.written.has(k)) {
         items.push({ kind: "stub", stub: s });
         this.written.add(k);
@@ -350,7 +361,7 @@ export class SyncFolder {
     const items: LogItem[] = [...snap.records.map((r) => ({ kind: "record" as const, ...r })), ...snap.stubs.map((stub) => ({ kind: "stub" as const, stub }))];
     const bytes = Buffer.concat(items.map(encodeItem));
     await this.fs.writeDurable(file, bytes);
-    this.written = new Set([...snap.records.map((r) => hex(sha(r.bytes))), ...snap.stubs.map((s) => "stub:" + hex(s.leaf))]);
+    this.written = new Set([...snap.records.map((r) => key32(sha(r.bytes))), ...snap.stubs.map((s) => "s" + key32(s.leaf))]);
     return { before, after: bytes.length };
   }
 
@@ -587,7 +598,7 @@ export class SyncFolder {
         if (prev) disk.set(p, prev); // not a delete
         return false;
       }
-      disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: h.chunks, vector: prev?.vector ?? [] });
+      disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: chunkList(h.chunks, h.sha256), vector: prev?.vector ?? [] });
       return false;
     }
     report.skipped.push({ path: p, reason: "not a file or a folder" });
@@ -1018,7 +1029,7 @@ export class SyncFolder {
     } else this.unsynced(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
-    this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: v.chunks.map((c) => [c.len, hex(c.sha)]), vector: toHexRefs(v.vector) });
+    this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) });
     report.applied.push(p);
   }
 

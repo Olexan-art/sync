@@ -3,7 +3,7 @@
 // resolution, epochs, cutoffs and snapshots. No disk and no network here: the file system adapter and the transport
 // sit on top (PLAN.md section 2).
 import { createHash, randomBytes } from "node:crypto";
-import { equalBytes, hex } from "./enc.js";
+import { equalBytes, hex, key32 } from "./enc.js";
 import { inclusionPath, inclusionPaths, leafHash } from "./merkle.js";
 import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type RecordProof, type ReplicaKey, type SignedBatch, type Stub } from "./batch.js";
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
@@ -107,17 +107,15 @@ export class Replica {
   /** The accepted records of one path (built once per state, not a walk over every record for each path). */
   acceptedAt(path: string): readonly Held[] {
     const st = this.state();
+    // the versions the state keeps per path (puts, deletes, resolves), and the few prunes, which it does not
     if (this.byPath?.st !== st) {
       const map = new Map<string, Held[]>();
-      for (const h of st.accepted) {
-        if (h.rec.path === undefined) continue;
-        const list = map.get(h.rec.path);
-        if (list) list.push(h);
-        else map.set(h.rec.path, [h]);
-      }
+      for (const h of st.accepted) if (h.rec.kind === "prune" && h.rec.path !== undefined) map.set(h.rec.path, [...(map.get(h.rec.path) ?? []), h]);
       this.byPath = { st, map };
     }
-    return this.byPath.map.get(path) ?? [];
+    const vs = (st.versions.get(path) ?? []).map((h) => h.held!);
+    const prunes = this.byPath.map.get(path);
+    return prunes ? [...vs, ...prunes] : vs;
   }
   private byPath?: { st: State; map: Map<string, Held[]> };
 
@@ -509,7 +507,7 @@ export class Replica {
     if (leaves.size && !leaves.has(leaf)) this.emit({ type: "equivocation", actor: actorKey(s.rec), counter: s.rec.counter });
     if (list) list.push(s);
     else this.store.set(k, [s]);
-    this.known.add(hex(s.hash));
+    this.known.add(key32(s.hash));
     const a = actorKey(s.rec);
     if (s.rec.counter > (this.seenMax.get(a) ?? 0)) this.seenMax.set(a, s.rec.counter);
     this.heldCounter(a, s.rec.counter);
@@ -550,7 +548,7 @@ export class Replica {
   private readonly known = new Set<string>();
   /** Whether these exact record bytes are held (by their SHA-256: 64 hex characters per record, not the record). */
   private holds(bytes: Uint8Array): boolean {
-    return this.known.has(hex(sha(bytes)));
+    return this.known.has(key32(sha(bytes)));
   }
 
   /** A record more than MAX_AHEAD counters past what is held of its actor without a gap is not kept: records that cannot
@@ -631,8 +629,8 @@ export class Replica {
   }
 
   /** Every signed record held, with its proof: what a peer that has nothing needs. */
-  records(): { bytes: Uint8Array; proof: RecordProof }[] {
-    return this.held().filter((s) => s.proof).map((s) => ({ bytes: s.bytes, proof: s.proof! }));
+  records(): { bytes: Uint8Array; proof: RecordProof; hash: Uint8Array }[] {
+    return this.held().filter((s) => s.proof).map((s) => ({ bytes: s.bytes, proof: s.proof!, hash: s.hash }));
   }
 
   /** What a new replica needs for the same state: policy records and the heads of every path (SPEC 6, compaction). */

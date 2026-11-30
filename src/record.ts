@@ -1,7 +1,7 @@
 // Records of format 1 (SPEC.md section 2): immutable operations of one actor, encoded canonically so that hashing and
 // signing see one byte string per record. decodeRecord accepts only what encodeRecord would write.
 import { createHash } from "node:crypto";
-import { Reader, SyncFormatError, Writer, compareBytes, equalBytes } from "./enc.js";
+import { Reader, SyncFormatError, Writer, compareBytes, equalBytes, intern } from "./enc.js";
 
 export const KINDS = ["put", "delete", "resolve", "prune", "acl", "cutoff", "close"] as const;
 export type Kind = (typeof KINDS)[number];
@@ -245,7 +245,7 @@ const MAX_LIST = 1 << 20;
 export function decodeRecord(b: Uint8Array): SyncRecord {
   if (b.length > MAX_RECORD_BYTES) bad("too_long", "a record is at most 16 MiB");
   const rd = new Reader(b);
-  const readRef = (): Ref => ({ replicaId: rd.raw(32).slice(), epoch: rd.raw(16).slice(), counter: rd.uint() });
+  const readRef = (): Ref => ({ replicaId: intern(rd.raw(32)), epoch: intern(rd.raw(16)), counter: rd.uint() });
   const readVRef = (): VRef => ({ ...readRef(), hash: rd.raw(32).slice() });
   const count = () => {
     const n = rd.uint();
@@ -267,8 +267,8 @@ export function decodeRecord(b: Uint8Array): SyncRecord {
         r.kind = KINDS[k - 1];
         break;
       }
-      case T.replicaId: r.replicaId = rd.bytesN(32).slice(); break;
-      case T.epoch: r.epoch = rd.bytesN(16).slice(); break;
+      case T.replicaId: r.replicaId = intern(rd.bytesN(32)); break;
+      case T.epoch: r.epoch = intern(rd.bytesN(16)); break;
       case T.counter: r.counter = rd.uint(); break;
       case T.path: r.path = rd.string(MAX_PATH_BYTES); if (!r.path) bad("zero_field"); break;
       case T.type: {
@@ -284,7 +284,12 @@ export function decodeRecord(b: Uint8Array): SyncRecord {
       case T.chunks: {
         const n = count();
         r.chunks = [];
-        for (let i = 0; i < n; i++) r.chunks.push({ len: rd.uint(), sha: rd.raw(32).slice() });
+        for (let i = 0; i < n; i++) {
+          const len = rd.uint();
+          const sha = rd.raw(32);
+          // a file of one chunk: its chunk hash is the file hash - one array for both
+          r.chunks.push({ len, sha: n === 1 && r.sha256 && equalBytes(sha, r.sha256) ? r.sha256 : sha.slice() });
+        }
         break;
       }
       case T.vector:

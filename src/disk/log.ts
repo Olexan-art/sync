@@ -2,7 +2,7 @@
 // payload's SHA-256, the payload. A crash can leave a torn frame at the end; reading stops at the first frame that does
 // not check out and the file is cut back to the last whole one. Every frame is a record with its proof, or a stub.
 import { createHash } from "node:crypto";
-import { Reader, Writer } from "../enc.js";
+import { Reader, Writer, equalBytes } from "../enc.js";
 import type { RecordProof, Stub } from "../batch.js";
 import type { DiskFs } from "./fs.js";
 
@@ -14,15 +14,21 @@ function writeProof(w: Writer, p: RecordProof) {
   w.bytes(p.headerBytes).raw(p.sig).uint(p.leafIndex).uint(p.path.length);
   for (const h of p.path) w.raw(h);
 }
-function readProof(r: Reader): RecordProof {
-  const headerBytes = r.bytes(1024).slice();
-  const sig = r.raw(64).slice();
+/** 0.6: the records of one batch share its header and signature (one copy per batch read, not per record), and a proof's
+ * path is one array with a view per node. */
+function readProof(r: Reader, batches: Map<string, { headerBytes: Uint8Array; sig: Uint8Array }>): RecordProof {
+  const h = r.bytes(1024);
+  const s = r.raw(64);
+  const key = Buffer.from(s.buffer, s.byteOffset, s.byteLength).toString("latin1");
+  let b = batches.get(key);
+  if (!b || !equalBytes(b.headerBytes, h)) batches.set(key, (b = { headerBytes: h.slice(), sig: s.slice() }));
   const leafIndex = r.uint();
   const n = r.uint();
   if (n > 64) throw new Error("bad proof");
+  const flat = r.raw(32 * n).slice();
   const path: Uint8Array[] = [];
-  for (let i = 0; i < n; i++) path.push(r.raw(32).slice());
-  return { headerBytes, sig, leafIndex, path };
+  for (let i = 0; i < n; i++) path.push(flat.subarray(32 * i, 32 * i + 32));
+  return { headerBytes: b.headerBytes, sig: b.sig, leafIndex, path };
 }
 
 export function encodeItem(it: LogItem): Uint8Array {
@@ -46,6 +52,7 @@ export function encodeItem(it: LogItem): Uint8Array {
 /** Every whole frame of a log file, and where the whole part ends. */
 export function decodeLog(buf: Uint8Array): { items: LogItem[]; end: number } {
   const items: LogItem[] = [];
+  const batches = new Map<string, { headerBytes: Uint8Array; sig: Uint8Array }>();
   let at = 0;
   while (at + 12 <= buf.length) {
     const len = Buffer.from(buf.buffer, buf.byteOffset + at, 4).readUInt32LE(0);
@@ -55,7 +62,7 @@ export function decodeLog(buf: Uint8Array): { items: LogItem[]; end: number } {
     try {
       const r = new Reader(payload);
       const kind = r.uint();
-      const proof = readProof(r);
+      const proof = readProof(r, batches);
       if (kind === 1) items.push({ kind: "record", proof, bytes: r.bytes(16 * 1024 * 1024).slice() });
       else if (kind === 2) items.push({ kind: "stub", stub: { proof, leaf: r.raw(32).slice() } });
       else break;
