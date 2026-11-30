@@ -21,7 +21,10 @@ function readProof(r: Reader, batches: Map<string, { headerBytes: Uint8Array; si
   const s = r.raw(64);
   const key = Buffer.from(s.buffer, s.byteOffset, s.byteLength).toString("latin1");
   let b = batches.get(key);
-  if (!b || !equalBytes(b.headerBytes, h)) batches.set(key, (b = { headerBytes: h.slice(), sig: s.slice() }));
+  if (!b || !equalBytes(b.headerBytes, h)) {
+    b = { headerBytes: h.slice(), sig: s.slice() };
+    batches.set(key, b);
+  }
   const leafIndex = r.uint();
   const n = r.uint();
   if (n > 64) throw new Error("bad proof");

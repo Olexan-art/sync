@@ -675,7 +675,10 @@ export class SyncFolder {
       // per folder per pass; a case-sensitive disk needs none, lstat is exact there)
       if (this.caseInsensitive) {
         let names = listed.get(parent);
-        if (!names) listed.set(parent, (names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[])));
+        if (!names) {
+          names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[]);
+          listed.set(parent, names);
+        }
         if (!names.includes(name)) {
           for (const other of names) if (other.toLowerCase() === name.toLowerCase()) queue.push(parent ? `${parent}/${other}` : other);
           continue; // gone (with its subtree), or only under another case

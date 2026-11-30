@@ -215,7 +215,10 @@ export class Replica {
   private readonly prefixes = new Map<string, { cs: Set<number>; n: number }>();
   private heldCounter(actor: string, counter: number) {
     let p = this.prefixes.get(actor);
-    if (!p) this.prefixes.set(actor, (p = { cs: new Set(), n: 0 }));
+    if (!p) {
+      p = { cs: new Set(), n: 0 };
+      this.prefixes.set(actor, p);
+    }
     if (counter <= p.n) return; // a second branch or a stub of a counter already counted: nothing to keep
     p.cs.add(counter);
     while (p.cs.has(p.n + 1)) p.cs.delete(++p.n);
