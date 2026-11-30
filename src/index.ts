@@ -11,4 +11,4 @@ export { CHUNKING, SyncFolder, type FolderMode, type DiskEntry, type FolderOptio
 export { nodeFs, type DiskFs } from "./disk/fs.js";
 export { Ignore } from "./disk/ignore.js";
 export { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate } from "./disk/paths.js";
-export { SyncLink, linkFolder, type LinkOptions, type MeshLike } from "./net/transport.js";
+export { SyncLink, accept, linkFolder, onOffer, syncFolder, type LinkOptions, type MeshLike, type Offer, type ShareOptions, type WithPolicy } from "./net/transport.js";

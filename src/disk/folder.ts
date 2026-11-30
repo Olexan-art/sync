@@ -239,6 +239,15 @@ export class SyncFolder {
 
   // ---------- records on disk ----------
 
+  /** Owners: gives `principal` rights (bits of RIGHTS), optionally until a time, and writes the grant to the log - in
+   * turn with the passes, like every other change of the records. */
+  grant(principal: string, rights: number, until?: number): Promise<void> {
+    return this.exclusive(async () => {
+      this.replica.grant(principal, rights, until);
+      await this.persistNow();
+    });
+  }
+
   /** Signs what was written and appends every record and stub not yet on disk to the log. */
   persist(): Promise<void> {
     return this.exclusive(() => this.persistNow());

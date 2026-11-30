@@ -5,13 +5,18 @@
 //   pvm-sync-index  { folder, have }          -> { records, stubs, more } the signed records the caller lacks, a page
 //   pvm-sync-chunk  { folder, sha }           -> { data } | { data: null } a chunk by SHA-256, from what is held here
 //   pvm-sync-poke   { folder }                -> {}                       "I have news": the callee pulls
-// Every call is answered only for a replica that has proven its key and may read the folder (SPEC 5.2, readers).
+// 0.5 adds one (PLAN.md 4, invitations):
+//   pvm-sync-offer  { folder, owner, mode, rights, until?, label? } -> {} | { already } | { refused }
+//                                                                        an owner invites this device to a folder
+// Every call but the offer is answered only for a replica that has proven its key and may read the folder (SPEC 5.2,
+// readers). An offer writes nothing: the program is told (onOffer) and joins only if it calls accept().
 // The engine and the disk layer do not know about the mesh: anything with this shape works (MeshLike).
 import { createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
 import { fromHex, hex } from "../enc.js";
 import { decodeHeader } from "../batch.js";
 import { decodeLog, encodeItem, type LogItem } from "../disk/log.js";
-import type { SyncFolder, SyncReport } from "../disk/folder.js";
+import { SyncFolder, type FolderMode, type SyncReport } from "../disk/folder.js";
+import { RIGHTS } from "../record.js";
 import { actorKey } from "../vector.js";
 import { SyncError } from "../replica.js";
 
@@ -19,7 +24,7 @@ import { SyncError } from "../replica.js";
 export interface MeshLike {
   readonly id: string;
   readonly dev: string;
-  members(): { dev: string }[];
+  members(): { dev: string; name?: string }[];
   serve(method: string, check: (body: unknown) => boolean, fn: (member: { dev: string }, body: unknown) => unknown): void;
   call(target: string, method: string, body?: unknown, o?: { timeoutMs?: number }): Promise<unknown>;
   /** hromada 5.6+: told when members come and go; without it the link only polls. Returns the unsubscribe. */
@@ -35,7 +40,45 @@ export interface LinkOptions {
   pageBytes?: number;
   timeoutMs?: number;
   onError?: (e: unknown) => void;
+  /** Whom this replica works with, by member name or device id: `{ nas: "receive", laptop: "both", guest: { mode:
+   * "receive", until } }`. On an owner, every member named here is invited (the mode it is offered decides its rights:
+   * `receive` reads, `both` and `send` also write; `until` ends them). On any replica it is also whom it serves: with
+   * it set, only the members named here and the folder's owners are served. Without it: everyone the folder allows. */
+  with?: WithPolicy;
+  /** A name for the folder shown to the members it is offered to. */
+  label?: string;
 }
+
+export type WithPolicy = Record<string, FolderMode | { mode: FolderMode; until?: number }>;
+
+/** An invitation to a folder, as the invited device sees it. */
+export interface Offer {
+  /** Folder id (hex). */
+  folder: string;
+  /** The folder's owner (hex). */
+  owner: string;
+  /** The device that sent it, and its name in the mesh. */
+  from: string;
+  fromName?: string;
+  /** The mode it is offered in, the rights that come with it (bits of RIGHTS), and until when (ms since 1970). */
+  mode: FolderMode;
+  rights: number;
+  until?: number;
+  label?: string;
+}
+
+export interface ShareOptions {
+  /** The mode offered (default `both`): `receive` gives reading, `both` and `send` reading and writing. */
+  mode?: FolderMode;
+  /** The rights end at this time (ms since 1970). */
+  until?: number;
+  label?: string;
+}
+
+/** How long an offer waits for the invited device's replica to say hello. */
+const OFFER_MS = 7 * 24 * 3600_000;
+const MODES: readonly string[] = ["both", "send", "receive"];
+const rightsFor = (mode: FolderMode) => (mode === "receive" ? RIGHTS.read : RIGHTS.read | RIGHTS.write);
 
 const SPKI = Buffer.from("302a300506032b6570032100", "hex");
 const enc = new TextEncoder();
@@ -44,8 +87,20 @@ const unb64 = (s: string) => new Uint8Array(Buffer.from(s, "base64"));
 const isObj = (b: unknown): b is Record<string, unknown> => typeof b === "object" && b !== null && !Array.isArray(b);
 const isHex = (s: unknown, n: number) => typeof s === "string" && s.length === n && /^[0-9a-f]+$/.test(s);
 
-/** The links of a mesh, by folder id: the four calls are served once per mesh and dispatched by folder. */
+/** The links of a mesh, by folder id: the calls are served once per mesh and dispatched by folder. */
 const served = new WeakMap<MeshLike, Map<string, SyncLink>>();
+/** Who on this side wants to hear about offers, per mesh. */
+const offerListeners = new WeakMap<MeshLike, Set<(o: Offer) => void>>();
+
+function linksOf(mesh: MeshLike): Map<string, SyncLink> {
+  let links = served.get(mesh);
+  if (!links) {
+    links = new Map();
+    served.set(mesh, links);
+    serveAll(mesh, links);
+  }
+  return links;
+}
 
 function helloMessage(meshId: string, folderId: string, replica: string, dev: string): Uint8Array {
   return Buffer.concat([enc.encode("hromada-sync/1 hello\0"), enc.encode(meshId), Buffer.from([0]), Buffer.from(folderId, "hex"), Buffer.from(replica, "hex"), enc.encode(dev)]);
@@ -65,12 +120,7 @@ export class SyncLink {
     if (Buffer.from(folder.replica.meshId).toString("utf8") !== mesh.id) throw new SyncError("wrong_mesh", "the folder belongs to another mesh");
     this.folderHex = hex(folder.replica.folder.folderId);
     folder.useFetch((sha) => this.fetch(sha));
-    let links = served.get(mesh);
-    if (!links) {
-      links = new Map();
-      served.set(mesh, links);
-      serveAll(mesh, links);
-    }
+    const links = linksOf(mesh);
     if (links.has(this.folderHex)) throw new SyncError("already_linked", "this folder is linked to this mesh already");
     links.set(this.folderHex, this);
     // the timer serves both: looking at the members and the periodic sync, whichever is more often
@@ -88,6 +138,69 @@ export class SyncLink {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.off?.();
     served.get(this.mesh)?.delete(this.folderHex);
+  }
+
+  /** Stops the link and closes the folder. */
+  async close(): Promise<void> {
+    this.stop();
+    await this.busy;
+    await this.folder.close();
+  }
+
+  // ---------- invitations and whom this replica works with ----------
+
+  /** Owner devices offered the folder, waiting for their replica's hello: dev -> what it was offered. */
+  private readonly offered = new Map<string, { rights: number; until?: number; at: number }>();
+  /** Members invited by `with` in this run (each once). */
+  private readonly invited = new Set<string>();
+
+  /** Owners: invites the member `dev` to this folder. Nothing is granted yet: the rights go to the replica that device
+   * says hello with, once it has accepted (within a week). */
+  async share(dev: string, o: ShareOptions = {}): Promise<void> {
+    if (!this.folder.replica.isOwner()) throw new SyncError("not_owner", "only an owner of the folder invites");
+    const mode = o.mode ?? "both";
+    if (!MODES.includes(mode)) throw new SyncError("bad_mode", String(mode));
+    if (o.until !== undefined && !(Number.isSafeInteger(o.until) && o.until > 0)) throw new SyncError("bad_until", String(o.until));
+    const rights = rightsFor(mode);
+    this.offered.set(dev, { rights, ...(o.until ? { until: o.until } : {}), at: Date.now() });
+    const label = o.label ?? this.o.label;
+    const r = await this.mesh.call(dev, "pvm-sync-offer", { folder: this.folderHex, owner: this.folder.replica.folder.owner, mode, rights, ...(o.until ? { until: o.until } : {}), ...(label ? { label: label.slice(0, 200) } : {}) }, { timeoutMs: this.o.timeoutMs ?? 30_000 });
+    if (isObj(r) && r.refused) {
+      this.offered.delete(dev);
+      throw new SyncError("offer_refused", `the device takes no invitations (${String(r.refused)})`);
+    }
+    // a replica of the folder runs there already (accepted earlier, its rights not given yet): meet it now
+    if (isObj(r) && r.already) await this.seq(async () => this.afterPull(dev, await this.pullFrom(dev, true).catch(() => 0)));
+  }
+
+  /** The entry of `with` for a member, by device id or by its name (a name two members share matches neither). */
+  private policyFor(dev: string): { mode: FolderMode; until?: number } | undefined {
+    const w = this.o.with;
+    if (!w) return undefined;
+    let v = Object.hasOwn(w, dev) ? w[dev] : undefined;
+    if (v === undefined) {
+      const members = this.mesh.members();
+      const name = members.find((m) => m.dev === dev)?.name;
+      if (name === undefined || !Object.hasOwn(w, name)) return undefined;
+      if (members.filter((m) => m.name === name).length > 1) {
+        this.o.onError?.(new SyncError("duplicate_name", `two members are named "${name}": use their device ids in "with"`));
+        return undefined;
+      }
+      v = w[name];
+    }
+    return typeof v === "string" ? { mode: v } : v;
+  }
+
+  /** Owners with `with`: invite the members named there whose replica is not yet allowed in. */
+  private async inviteNamed() {
+    if (!this.o.with || !this.folder.replica.isOwner()) return;
+    for (const { dev } of this.mesh.members()) {
+      if (this.invited.has(dev) || this.allowed(dev)) continue;
+      const p = this.policyFor(dev);
+      if (!p) continue;
+      this.invited.add(dev);
+      await this.share(dev, p).catch((e) => this.o.onError?.(e));
+    }
   }
 
   /** Replicas of this folder among the connected members (proven by hello). */
@@ -128,6 +241,7 @@ export class SyncLink {
       // less and less often, so a member is met even with no polling and no further member event
       if (unmet) this.retryLater();
       else this.retryMs = 0;
+      await this.inviteNamed();
       if (this.o.every && Date.now() - this.lastSync >= this.o.every) await this.syncNow();
     } catch (e) {
       this.o.onError?.(e);
@@ -185,7 +299,18 @@ export class SyncLink {
     if (!isObj(r) || !isHex(r.replica, 64) || typeof r.sig !== "string") return false;
     if (!verifyHello(this.mesh.id, this.folderHex, r.replica as string, dev, unb64(r.sig))) return false;
     this.bound.set(dev, r.replica as string);
+    await this.admit(dev, r.replica as string);
     return true;
+  }
+
+  /** The replica of a device this owner invited proved itself (a hello either way): it accepted, so its key gets what
+   * was offered - once, and only within a week. The offer is bound to the device the mesh authenticated, the replica
+   * key to that device by the signed hello. */
+  private async admit(dev: string, replica: string) {
+    const offer = this.offered.get(dev);
+    if (!offer || this.stopped || !this.folder.replica.isOwner() || this.folder.replica.mayRead(replica)) return;
+    this.offered.delete(dev);
+    if (Date.now() - offer.at < OFFER_MS) await this.folder.grant(replica, offer.rights, offer.until);
   }
 
   /** Takes every record and stub `dev` has that this replica lacks, page by page. */
@@ -236,18 +361,21 @@ export class SyncLink {
 
   // ---------- the serving side ----------
 
-  /** May the replica this member proved to be read the folder? */
+  /** May the replica this member proved to be read the folder - and, with `with` set, is the member one this replica
+   * works with (or an owner's replica)? */
   allowed(dev: string): boolean {
     const replica = this.bound.get(dev);
     if (!replica) return false;
-    return this.folder.replica.mayRead(replica);
+    if (!this.folder.replica.mayRead(replica)) return false;
+    return !this.o.with || this.folder.replica.state().policy.owners.has(replica) || this.policyFor(dev) !== undefined;
   }
 
-  answerHello(dev: string, body: Record<string, unknown>): unknown {
+  async answerHello(dev: string, body: Record<string, unknown>): Promise<unknown> {
     if (!isHex(body.replica, 64) || typeof body.sig !== "string") throw new SyncError("bad_hello");
     if (!verifyHello(this.mesh.id, this.folderHex, body.replica as string, dev, unb64(body.sig))) throw new SyncError("bad_hello", "the signature does not prove the replica key");
     const first = !this.bound.has(dev);
     this.bound.set(dev, body.replica as string);
+    await this.admit(dev, body.replica as string);
     // a replica of this folder just proved itself: take what it has too (it may have come up after this link looked)
     // with a hello of its own first: the caller binds this device only when it reads the answer, which may come later
     if (first && !this.stopped && this.allowed(dev)) void this.seq(async () => this.afterPull(dev, await this.pullFrom(dev, true).catch(() => 0)));
@@ -342,6 +470,78 @@ function serveAll(mesh: MeshLike, links: Map<string, SyncLink>) {
   mesh.serve("pvm-sync-index", isObj, (m, b) => link(b).answerIndex(m.dev, b as Record<string, unknown>));
   mesh.serve("pvm-sync-chunk", isObj, (m, b) => link(b).answerChunk(m.dev, b as Record<string, unknown>));
   mesh.serve("pvm-sync-poke", isObj, (m, b) => link(b).answerPoke(m.dev));
+  mesh.serve("pvm-sync-offer", isObj, (m, b) => answerOffer(mesh, links, m.dev, b as Record<string, unknown>));
+}
+
+function answerOffer(mesh: MeshLike, links: Map<string, SyncLink>, from: string, b: Record<string, unknown>): unknown {
+  if (!isHex(b.folder, 32) || !isHex(b.owner, 64) || typeof b.mode !== "string" || !MODES.includes(b.mode)) throw new SyncError("bad_request");
+  if (!Number.isSafeInteger(b.rights) || (b.rights as number) <= 0 || (b.rights as number) > 15) throw new SyncError("bad_request");
+  if (b.until !== undefined && !(Number.isSafeInteger(b.until) && (b.until as number) > 0)) throw new SyncError("bad_request");
+  if (b.label !== undefined && typeof b.label !== "string") throw new SyncError("bad_request");
+  if (links.has(b.folder as string)) return { already: true }; // a replica of it runs here: its hello will do
+  const fns = offerListeners.get(mesh);
+  if (!fns?.size) return { refused: "no_listener" }; // an answer, not an error: the mesh passes errors on as "failed"
+  const fromName = mesh.members().find((m) => m.dev === from)?.name;
+  const offer: Offer = { folder: b.folder as string, owner: b.owner as string, from, ...(fromName !== undefined ? { fromName } : {}), mode: b.mode as FolderMode, rights: b.rights as number, ...(b.until ? { until: b.until as number } : {}), ...(b.label ? { label: (b.label as string).slice(0, 200) } : {}) };
+  for (const fn of fns) {
+    try {
+      fn(offer);
+    } catch {
+      // a listener's own failure is its own
+    }
+  }
+  return {};
+}
+
+/** Hears the invitations that come to this device. Nothing is written until the program calls `accept`. Returns the
+ * unsubscribe; with no listener, offers are refused. */
+export function onOffer(mesh: MeshLike, fn: (offer: Offer) => void): () => void {
+  linksOf(mesh);
+  let fns = offerListeners.get(mesh);
+  if (!fns) {
+    fns = new Set();
+    offerListeners.set(mesh, fns);
+  }
+  fns.add(fn);
+  return () => void fns.delete(fn);
+}
+
+/** Accepts an invitation: makes `path` (an existing, empty or not, folder that is not synced yet) a replica of the
+ * folder offered and links it. The owner grants the rights offered when this replica first says hello. */
+export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { path: string; mode?: FolderMode }): Promise<SyncLink> {
+  const { path, mode, ...link } = o;
+  const folder = await SyncFolder.join(path, { meshId: new TextEncoder().encode(mesh.id), folderId: fromHex(offer.folder), owner: offer.owner, mode: mode ?? offer.mode });
+  try {
+    return new SyncLink(folder, mesh, link);
+  } catch (e) {
+    await folder.close();
+    throw e;
+  }
+}
+
+/** One call for a folder on a mesh (PLAN.md 15): opens the synced folder at `path`, or makes it a new folder whose owner
+ * is this replica, and links it. With `id` (the folder id, hex) it only opens: a missing marker is an error, never a
+ * new folder (an unmounted disk must not become an empty folder). */
+export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string; id?: string; mode?: FolderMode }): Promise<SyncLink> {
+  const { path, id, mode, ...link } = o;
+  const fo = { meshId: new TextEncoder().encode(mesh.id), ...(mode ? { mode } : {}) };
+  let folder: SyncFolder;
+  try {
+    folder = await SyncFolder.open(path, fo);
+  } catch (e) {
+    if (id !== undefined || !(e instanceof SyncError) || e.code !== "no_marker") throw e;
+    folder = await SyncFolder.create(path, fo);
+  }
+  if (id !== undefined && hex(folder.replica.folder.folderId) !== id.toLowerCase()) {
+    await folder.close();
+    throw new SyncError("wrong_folder", `${path} holds another folder`);
+  }
+  try {
+    return new SyncLink(folder, mesh, link);
+  } catch (e) {
+    await folder.close();
+    throw e;
+  }
 }
 
 function merge(a: SyncReport, b: SyncReport): SyncReport {
