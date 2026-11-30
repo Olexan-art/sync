@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.6.0 - unreleased
+## 0.6.0 - 2026-11-30
 
 Large folders (PLAN.md 13). Additions only: the format and the wire do not change.
 
