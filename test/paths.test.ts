@@ -113,7 +113,7 @@ test("0.6 paths: a rename that only changes case, given by its old name", { skip
 test("0.6 paths: random changes reported by path leave nothing for a full scan (40 worlds)", async () => {
   let seed = 6001;
   const rnd = (n: number) => {
-    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff;
     return seed % n;
   };
   for (let world = 0; world < 40; world++) {

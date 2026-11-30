@@ -4,6 +4,7 @@
 // More: DISK_FUZZ_RUNS=50 DISK_FUZZ_STEPS=80 npm test
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { Replica } from "../src/replica.js";
 import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -169,6 +170,14 @@ async function world(seed: number) {
   return { problems, log };
 }
 
+// 0.6: every in-place update of the state is checked against computing it whole (Replica.hold throws on a difference)
+if (process.env.SYNC_CHECK_STATE !== "0") process.env.SYNC_CHECK_STATE = "1";
+
+test.after(() => {
+  // the fast path must really have run here, or the check above proved nothing
+  assert.ok(Replica.counts.fast > 0, `no in-place state update in the fuzz (${JSON.stringify(Replica.counts)})`);
+  console.log(`# state updates in place ${Replica.counts.fast}, computed whole ${Replica.counts.full}`);
+});
 test(`disk fuzz: ${RUNS} worlds x ${STEPS} steps on real folders converge without losing content`, async () => {
   const failed: string[] = [];
   for (let seed = FIRST; seed < FIRST + RUNS; seed++) {

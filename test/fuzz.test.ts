@@ -2,12 +2,21 @@
 // the first one's last steps. More runs: FUZZ_RUNS=2000 FUZZ_STEPS=200 FUZZ_SEED=20000 npm test.
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { Replica } from "../src/replica.js";
 import { World } from "./sim.js";
 
 const RUNS = Number(process.env.FUZZ_RUNS) || 120;
 const STEPS = Number(process.env.FUZZ_STEPS) || 80;
 const FIRST = Number(process.env.FUZZ_SEED) || 1;
 
+// 0.6: every in-place update of the state is checked against computing it whole (Replica.hold throws on a difference)
+if (process.env.SYNC_CHECK_STATE !== "0") process.env.SYNC_CHECK_STATE = "1";
+
+test.after(() => {
+  // the fast path must really have run here, or the check above proved nothing
+  assert.ok(Replica.counts.fast > 0, `no in-place state update in the fuzz (${JSON.stringify(Replica.counts)})`);
+  console.log(`# state updates in place ${Replica.counts.fast}, computed whole ${Replica.counts.full}`);
+});
 test(`fuzz: ${RUNS} worlds x ${STEPS} steps converge without losing a version`, () => {
   let rounds = 0;
   const failed: string[] = [];

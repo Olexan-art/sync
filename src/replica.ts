@@ -9,7 +9,7 @@ import { MAX_BATCH, signBatch, verifyBatch, verifyRecord, verifyStub, type Recor
 import { encodeRecord, sortVRefs, type Ref, type SyncRecord } from "./record.js";
 import { compare } from "./vector.js";
 import { RIGHTS } from "./record.js";
-import { computeState, contentKey, copyPath, principalOf, type Head, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
+import { addData, computeState, contentKey, stateDiff, copyPath, principalOf, type Head, type Content, type Entry, type Folder, type Held, type State } from "./state.js";
 import { actorKey, bump, merge, refKey } from "./vector.js";
 
 /** A refused operation; `code` says why. */
@@ -123,6 +123,7 @@ export class Replica {
 
   state(): State {
     if (!this.cache) {
+      Replica.counts.full++;
       this.cache = computeState(this.folder, [...this.store.values()].flat(), this.evidence());
       for (const h of this.cache.accepted) {
         const k = actorKey(h.rec);
@@ -512,9 +513,38 @@ export class Replica {
     const a = actorKey(s.rec);
     if (s.rec.counter > (this.seenMax.get(a) ?? 0)) this.seenMax.set(a, s.rec.counter);
     this.heldCounter(a, s.rec.counter);
+    if (s.rec.kind === "close") this.linkTargets.add(actorKey({ replicaId: s.rec.subject ?? s.rec.replicaId, epoch: s.rec.subjectEpoch! }));
+    const own = equalBytes(s.rec.replicaId, this.key.replicaId);
     // inside a batch only this replica's own records arrive here (author); the state is recomputed when it ends
-    if (!this.frozen || !equalBytes(s.rec.replicaId, this.key.replicaId) || (s.rec.kind !== "put" && s.rec.kind !== "delete" && s.rec.kind !== "close")) this.cache = undefined;
+    if (this.frozen && own && (s.rec.kind === "put" || s.rec.kind === "delete" || s.rec.kind === "close")) return true;
+    // 0.6: the next put or delete of an actor, touching only its own path, updates the state in place
+    if (this.cache && this.nextOnly(s) && addData(this.folder, this.cache, s)) {
+      this.byPath = undefined;
+      if (s.rec.counter > (this.acceptedMax.get(a) ?? 0)) this.acceptedMax.set(a, s.rec.counter);
+      Replica.counts.fast++;
+      if (process.env.SYNC_CHECK_STATE === "1") {
+        const full = computeState(this.folder, [...this.store.values()].flat(), this.evidence());
+        const diff = stateDiff(this.cache, full);
+        if (diff) throw new Error(`incremental state differs from computeState: ${diff} (${s.rec.kind} ${s.rec.path} ${a}:${s.rec.counter})`);
+      }
+      return true;
+    }
+    this.cache = undefined;
     return true;
+  }
+
+  /** Actors an epoch link (close) names: a record of theirs can make another actor's records count. */
+  private readonly linkTargets = new Set<string>();
+  /** How often the state was updated in place (0.6), and computed whole - for tests and benchmarks. */
+  static readonly counts = { fast: 0, full: 0 };
+  /** What addData cannot see from the state: the record is the next counter of its actor with nothing held after it,
+   * no epoch link names its actor, and it is the only leaf at its id. */
+  private nextOnly(s: Stored): boolean {
+    const a = actorKey(s.rec);
+    const p = this.prefixes.get(a);
+    if (!p || p.n !== s.rec.counter || p.cs.size) return false;
+    if (this.linkTargets.has(a)) return false;
+    return this.leavesOf(refKey(s.rec)).size === 1;
   }
 
   private readonly known = new Set<string>();

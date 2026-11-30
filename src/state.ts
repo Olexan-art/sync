@@ -90,6 +90,11 @@ export interface State {
   forks: Map<string, number>;
   /** Per actor: how far its records count here (contiguous and with its epoch chain complete; SPEC 5.0). */
   usable: Map<string, number>;
+  /** Internal, for an update of one path (addData): every accepted version per path, the exact records named as parents
+   * by accepted resolves, and accepted records by their exact id. */
+  versions: Map<string, Head[]>;
+  named: Set<string>;
+  byExact: Map<string, Held>;
 }
 
 const enc = new TextEncoder();
@@ -391,20 +396,8 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
   const heads = new Map<string, Head[]>();
   const byExact = new Map<string, Held>();
   for (const h of accepted) byExact.set(exactKey(h.rec, h.hash), h);
-  // a resolve that only re-asserts a winner some other head already replaced (that head saw the winner's origin) takes
-  // no part: its losers have their copies already, and its content was replaced knowingly - re-asserting it brought back
-  // content whose bytes were gone (the disk fuzz found it)
-  const fresh = (hs: Head[]): Head[] => {
-    const keep = hs.filter((h) => {
-      if (h.fork || h.held?.rec.kind !== "resolve") return true;
-      const o = byExact.get(exactKey(h.origin, h.origin.hash))?.rec.vector;
-      if (!o || forked(h.origin) || o.some(forked)) return true; // a fork's vector entries cannot be read
-      return !hs.some((w) => w !== h && !w.fork && contentKey(w.content) !== contentKey(h.content) && compare(o, w.vector) === "before");
-    });
-    return keep.length ? keep : hs;
-  };
   const forked = (r: { replicaId: Uint8Array; epoch: Uint8Array }) => forks.has(actorKey(r));
-  for (const [p, vs] of byPath) heads.set(p, fresh(maximal(vs, named, byExact, forked)));
+  for (const [p, vs] of byPath) heads.set(p, headsOf(vs, named, byExact, forked));
 
   const view = new Map<string, Entry>();
   const conflicts = new Map<string, Conflict>();
@@ -424,7 +417,83 @@ export function computeState(f: Folder, held: readonly Held[], evidence?: Readon
     const prev = view.get(c.path);
     if (!prev || compareHeads(head, { origin: prev.origin, vector: [], content: prev }) > 0) view.set(c.path, { path: c.path, ...head.content!, vector: [], origin: head.origin, virtual: true });
   }
-  return { policy, accepted, heads, conflicts, view, forks, usable };
+  return { policy, accepted, heads, conflicts, view, forks, usable, versions: byPath, named, byExact };
+}
+
+/** The heads of one path from all its accepted versions (SPEC 5.3). */
+function headsOf(vs: Head[], named: Set<string>, byExact: Map<string, Held>, forked: (r: { replicaId: Uint8Array; epoch: Uint8Array }) => boolean): Head[] {
+  // a resolve that only re-asserts a winner some other head already replaced (that head saw the winner's origin) takes
+  // no part: its losers have their copies already, and its content was replaced knowingly - re-asserting it brought back
+  // content whose bytes were gone (the disk fuzz found it)
+  const hs = maximal(vs, named, byExact, forked);
+  const keep = hs.filter((h) => {
+    if (h.fork || h.held?.rec.kind !== "resolve") return true;
+    const o = byExact.get(exactKey(h.origin, h.origin.hash))?.rec.vector;
+    if (!o || forked(h.origin) || o.some(forked)) return true; // a fork's vector entries cannot be read
+    return !hs.some((w) => w !== h && !w.fork && contentKey(w.content) !== contentKey(h.content) && compare(o, w.vector) === "before");
+  });
+  return keep.length ? keep : hs;
+}
+
+/** 0.6: one more accepted put or delete, applied to a state in place - the same result computeState would give, for the
+ * cases where only its own path can change. False (the state untouched) for anything else; the caller then computes
+ * the whole state. The caller checks what the state cannot see: the record is the next counter of its actor with nothing
+ * held after it (no tail it would unlock), no epoch links to that actor, and only one leaf at its id (no fork). Here:
+ * a put or delete, its actor not forked and counting exactly up to it, its author a writer neither revoked nor
+ * demoted, no vector entry of a revoked or demoted principal (that would move their window), and its path with no
+ * conflict or virtual copy before or after (copies are other paths). */
+export function addData(f: Folder, st: State, h: Held): boolean {
+  const r = h.rec;
+  if (r.kind !== "put" && r.kind !== "delete") return false;
+  const a = actorKey(r);
+  if (st.forks.has(a) || (st.usable.get(a) ?? 0) !== r.counter - 1) return false;
+  const p = st.policy;
+  const author = principalOf(f, r.replicaId);
+  if (!p.writers.has(author) || p.revoked.has(author) || p.demoted.has(author)) return false;
+  for (const v of r.vector ?? []) {
+    const w = principalOf(f, v.replicaId);
+    if (p.revoked.has(w) || p.demoted.has(w)) return false;
+  }
+  const path = r.path!;
+  if (st.conflicts.has(path) || st.view.get(path)?.virtual) return false;
+  const head: Head = { held: h, origin: { replicaId: r.replicaId, epoch: r.epoch, counter: r.counter, hash: h.hash }, vector: r.vector!, ...(r.kind === "delete" ? {} : { content: contentOf(r)! }) };
+  const versions = [...(st.versions.get(path) ?? []), head];
+  const key = exactKey(r, h.hash);
+  st.byExact.set(key, h); // a resolve already accepted may name it as a parent: its path reads it from here
+  const hs = headsOf(versions, st.named, st.byExact, (x) => st.forks.has(actorKey(x)));
+  const s = settle(f, path, hs);
+  if (s.conflict) {
+    st.byExact.delete(key);
+    return false;
+  }
+  st.accepted.add(h);
+  st.usable.set(a, r.counter);
+  st.versions.set(path, versions);
+  st.heads.set(path, hs);
+  if (s.entry) st.view.set(path, s.entry);
+  else st.view.delete(path);
+  return true;
+}
+
+/** Where two states differ (undefined when they agree): for checking addData against computeState. */
+export function stateDiff(a: State, b: State): string | undefined {
+  if (viewDigest(a.view) !== viewDigest(b.view)) return "view";
+  if (a.accepted.size !== b.accepted.size) return `accepted ${a.accepted.size} vs ${b.accepted.size}`;
+  const hashes = new Set([...b.accepted].map((h) => hex(h.hash)));
+  for (const h of a.accepted) if (!hashes.has(hex(h.hash))) return "accepted records";
+  const headsKey = (m: Map<string, Head[]>) => [...m].map(([p, hs]) => `${p}=${hs.map((h) => exactKey(h.origin, h.origin.hash) + (h.held ? hex(h.held.hash) : "")).sort().join("+")}`).sort().join("|");
+  if (headsKey(a.heads) !== headsKey(b.heads)) return "heads";
+  if ([...a.conflicts.keys()].sort().join() !== [...b.conflicts.keys()].sort().join()) return "conflicts";
+  const m = (x: Map<string, number>) => [...x].filter(([, n]) => n > 0).sort(([p], [q]) => (p < q ? -1 : 1)).join();
+  if (m(a.usable) !== m(b.usable)) return "usable";
+  if (m(a.forks) !== m(b.forks)) return "forks";
+  // what the next in-place update builds on must match too, not only what shows now
+  const keys = (x: Map<string, unknown> | Set<string>) => [...x.keys()].sort().join();
+  if (keys(a.byExact) !== keys(b.byExact)) return "byExact";
+  if (keys(a.named) !== keys(b.named)) return "named";
+  const vs = (x: Map<string, Head[]>) => [...x].map(([p, hs]) => `${p}=${hs.map((h) => exactKey(h.origin, h.origin.hash) + (h.held ? hex(h.held.hash) : "")).sort().join("+")}`).sort().join("|");
+  if (vs(a.versions) !== vs(b.versions)) return "versions";
+  return undefined;
 }
 
 /** A digest of a view: equal for replicas that agree on every path, content and vector. */

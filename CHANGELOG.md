@@ -27,6 +27,16 @@ Large folders (PLAN.md 13). Additions only: the format and the wire do not chang
   watch - ENOSPC (Linux's `fs.inotify.max_user_watches`), EMFILE, at start or later when a new subfolder uses up the
   last watch - it says why and falls back to a full scan every 60 s.
 - `SyncLink.syncNow({ paths })`: the second pass only applies what the pulls brought (`paths: []`), no second scan.
+- **Idle passes write nothing**: `index.json` and `trash.json` only when they changed (an idle pass over 100 000 files
+  used to rewrite tens of megabytes). A folder's entry refreshed only when its stat changed.
+- **The state updated in place** when a record arrives: the next put or delete of an actor that touches only its own
+  path changes that path's heads and entry, computed by the same functions as the whole state; everything else (an acl,
+  a cutoff, a close, a resolve, a gap filled, a fork, a revoked or demoted principal in the vector, a conflict before or
+  after) computes the state whole as before. `SYNC_CHECK_STATE=1` checks every in-place update against the whole
+  computation; the fuzz runs with it on (800 worlds x 200 steps: 41 662 updates, no difference), and every condition
+  was checked to matter - removed, the check fails - except one that another condition also covers.
+- Watcher: `narrow` in one pass over the batch; a link's `watch.onError` wins over its `onError`; a full scan in the
+  fallback never queues behind a slow one.
 
 ## 0.5.1 - 2026-11-30
 
