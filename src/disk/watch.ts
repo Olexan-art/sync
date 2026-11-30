@@ -50,6 +50,7 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
   let fallback: ReturnType<typeof setInterval> | undefined;
   let running: Promise<unknown> = Promise.resolve();
   let closed = false;
+  let busy = false;
   let w: ReturnType<typeof fsWatch> | undefined;
   const state = { watching: false };
 
@@ -60,7 +61,13 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     pending.clear();
     all = false;
     first = 0;
-    running = running.then(() => onChange(paths)).catch((e) => o.onError?.(e as Error));
+    busy = true;
+    running = running
+      .then(() => onChange(paths))
+      .catch((e) => o.onError?.(e as Error))
+      .finally(() => {
+        busy = false;
+      });
   };
   const schedule = () => {
     const now = Date.now();
@@ -99,6 +106,7 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
           : `the folder cannot be watched (${(e as Error)?.message ?? code})`;
     o.onError?.(Object.assign(new Error(`watcher stopped: ${why}; a full scan runs every ${Math.round(fallbackMs / 1000)} s instead`), { code: `watch_${code}`, cause: e }));
     fallback = setInterval(() => {
+      if (busy) return; // a full scan longer than the interval: never a queue of them
       all = true;
       run();
     }, fallbackMs);
@@ -137,10 +145,8 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
  * a folder, still a folder, with a path inside it in the batch, is not walked again (its children are looked at).
  * A folder that is new, gone, or changed alone stays in, and is walked. */
 export function narrow(paths: string[], folder: { indexed(p: string): "file" | "dir" | undefined }): string[] {
-  const set = new Set(paths);
-  return paths.filter((p) => {
-    if (folder.indexed(p) !== "dir") return true;
-    for (const q of set) if (q !== p && q.startsWith(p + "/")) return false;
-    return true;
-  });
+  // every folder that has a path of the batch inside it, in one pass over the batch
+  const above = new Set<string>();
+  for (const q of paths) for (let i = q.indexOf("/"); i > 0; i = q.indexOf("/", i + 1)) above.add(q.slice(0, i));
+  return paths.filter((p) => !(above.has(p) && folder.indexed(p) === "dir"));
 }

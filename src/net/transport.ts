@@ -132,7 +132,7 @@ export class SyncLink {
     this.timer.unref?.();
     // a member that arrives is pulled from at once, not at the next poll
     if (typeof mesh.onMembers === "function") this.off = mesh.onMembers(() => void this.tick());
-    if (o.watch) this.watcher = watchFolder(folder, { ...(typeof o.watch === "object" ? o.watch : {}), ...(o.onError ? { onError: o.onError } : {}), onChange: (paths) => this.syncNow(paths ? { paths } : {}) });
+    if (o.watch) this.watcher = watchFolder(folder, { ...(o.onError ? { onError: o.onError } : {}), ...(typeof o.watch === "object" ? o.watch : {}), onChange: (paths) => this.syncNow(paths ? { paths } : {}) });
     void this.tick();
   }
 

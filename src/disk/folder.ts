@@ -117,7 +117,7 @@ const depth = (p: string) => p.split("/").length;
 
 export class SyncFolder {
   readonly replica: Replica;
-  private index = new Map<string, DiskEntry>();
+  private index = new DirtyMap<string, DiskEntry>();
   private trash: TrashItem[] = [];
   private written = new Set<string>();
   private ignore = new Ignore();
@@ -238,8 +238,10 @@ export class SyncFolder {
     this.replica.receiveStubs(stubs);
     for (const r of recs) this.written.add(hex(sha(r.bytes)));
     for (const s of stubs) this.written.add("stub:" + hex(s.leaf));
-    this.index = new Map(Object.entries(await this.readJson<Record<string, DiskEntry>>("index.json", {})));
+    this.index = new DirtyMap(Object.entries(await this.readJson<Record<string, DiskEntry>>("index.json", {})));
+    this.index.dirty = false;
     this.trash = await this.readJson<TrashItem[]>("trash.json", []);
+    this.trashWritten = JSON.stringify(this.trash);
     await this.recover();
     this.caseInsensitive = await this.probeCase();
   }
@@ -394,7 +396,7 @@ export class SyncFolder {
       }
       await this.persistNow();
       await this.syncDirs();
-      await this.writeJson("index.json", Object.fromEntries(this.index));
+      await this.writeIndex();
       return out;
     });
   }
@@ -492,10 +494,24 @@ export class SyncFolder {
     await this.persistNow();
     if (this.mode !== "send") await this.apply(disk, report); // `send`: nothing of the others is written here
     await this.syncDirs();
-    await this.writeJson("index.json", Object.fromEntries(this.index));
-    await this.writeJson("trash.json", this.trash);
+    await this.writeIndex();
+    await this.writeTrash();
     this.places = undefined;
     return report;
+  }
+
+  /** The index and the trash list are written only when they changed: an idle pass over 100 000 files writes nothing. */
+  private async writeIndex() {
+    if (!this.index.dirty) return;
+    await this.writeJson("index.json", Object.fromEntries(this.index));
+    this.index.dirty = false;
+  }
+  private trashWritten = "[]";
+  private async writeTrash() {
+    const text = JSON.stringify(this.trash);
+    if (text === this.trashWritten) return;
+    await this.writeJson("trash.json", this.trash);
+    this.trashWritten = text;
   }
 
   /** Folders that received new files this pass: each made durable once, before the index names those files (a file
@@ -695,7 +711,7 @@ export class SyncFolder {
     for (const p of paths) {
       const d = disk.get(p);
       const i = this.index.get(p);
-      if (d && i && keyOf(d) === keyOf(i)) this.index.set(p, { ...d, vector: i.vector });
+      if (d && i && d !== i && keyOf(d) === keyOf(i) && !sameEntryStat(d, i)) this.index.set(p, { ...d, vector: i.vector });
     }
     if (!changed.length) return;
     if (this.mode === "receive") {
@@ -1127,7 +1143,7 @@ export class SyncFolder {
     }
     this.trash = keep;
     this.places = undefined;
-    await this.writeJson("trash.json", this.trash);
+    await this.writeTrash();
     return gone;
   }
 
@@ -1138,6 +1154,27 @@ export class SyncFolder {
 }
 
 const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
+
+/** A Map that knows whether it changed since it was last written. */
+class DirtyMap<K, V> extends Map<K, V> {
+  dirty = true;
+  override set(k: K, v: V): this {
+    this.dirty = true;
+    return super.set(k, v);
+  }
+  override delete(k: K): boolean {
+    const had = super.delete(k);
+    if (had) this.dirty = true;
+    return had;
+  }
+  override clear(): void {
+    this.dirty = true;
+    super.clear();
+  }
+}
+
+/** The same stat as the index has (a folder's entry is made again on every scan). */
+const sameEntryStat = (a: DiskEntry, b: DiskEntry) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.exec === b.exec;
 
 /** A path from outside (a watcher, an editor) as the folder's paths are written: `/` separators, no `./` or leading
  * `/`, NFC. Undefined for one that leads out of the folder (`..`) or is absolute on another drive. */

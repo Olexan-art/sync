@@ -160,3 +160,21 @@ test("0.6 paths: a folder moved in, given by its name alone, brings everything i
   assert.deepEqual((await w.a.sync()).recorded, []);
   await w.done();
 });
+
+test("0.6 idle passes write neither index.json nor trash.json", async () => {
+  const w = await pair();
+  await fsp.mkdir(join(w.da, "dir"));
+  await fsp.writeFile(join(w.da, "dir", "a.md"), "a");
+  await w.a.sync();
+  const stamp = async () => (await Promise.all(["index.json", "trash.json"].map((n) => fsp.stat(join(w.da, ".hromada", n)).then((s) => s.mtimeMs, () => 0)))).join(",");
+  const before = await stamp();
+  await new Promise((r) => setTimeout(r, 50));
+  await w.a.sync();
+  await w.a.sync({ paths: [] });
+  await w.a.sync({ paths: ["dir/a.md", "dir"] });
+  assert.equal(await stamp(), before, "nothing changed, nothing written");
+  await fsp.writeFile(join(w.da, "dir", "a.md"), "a edited");
+  await w.a.sync();
+  assert.notEqual(await stamp(), before, "a change is written");
+  await w.done();
+});

@@ -149,3 +149,18 @@ test("0.6 watch: two machines over a mesh, the watching link sends what changes 
   await fsp.writeFile(join(da, "hello.md"), "written, nothing called");
   await until("hello.md on b", async () => (await fsp.readFile(join(db, "hello.md"), "utf8").catch(() => "")) === "written, nothing called", 20_000);
 });
+
+test("0.6 watch: a full scan slower than the fallback interval never queues more of them", async () => {
+  const d = await tmp();
+  const f = await SyncFolder.create(d, { meshId });
+  let calls = 0;
+  const { watch } = fakeWatch({ throwOnStart: "EMFILE" });
+  const w = watchFolder(f, { debounceMs: 10, fallbackMs: 50, watch, onError: () => {}, onChange: async () => {
+    calls++;
+    await sleep(400);
+  } });
+  await sleep(900);
+  await w.close();
+  assert.ok(calls <= 3, `${calls} full scans in 900 ms at 400 ms each`);
+  await f.close();
+});
