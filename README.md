@@ -37,7 +37,7 @@ Version 0.5: real folders kept in step between the members of a hromada mesh, wi
 
 ## How it was tested
 
-- 104 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 108 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -53,7 +53,7 @@ Version 0.5: real folders kept in step between the members of a hromada mesh, wi
   replica serves - each guard checked the same way.
 
 ```sh
-npm ci && npm run build && npm test             # 104 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 108 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 

@@ -133,9 +133,6 @@ export class SyncFolder {
   ) {
     this.replica = replica;
     this.stateDir = stateOf(root, o);
-    const rel = relative(resolve(root), this.stateDir);
-    // a state folder inside the synced folder is sync's own path there: never scanned, never written from a record
-    if (o.stateDir && rel && !rel.startsWith("..") && !isAbsolute(rel)) this.ownRel = [rel.split(sep).join("/").toLowerCase()];
   }
   /** Where this replica's state lives (`<root>/.hromada` unless `stateDir` says otherwise). */
   readonly stateDir: string;
@@ -174,7 +171,9 @@ export class SyncFolder {
     } catch (e) {
       if (e instanceof SyncError) throw e;
     }
+    if (o.stateDir && resolve(sd) === resolve(root)) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself");
     await fs.mkdir(sd);
+    if (o.stateDir && (await fs.realpath(sd)) === (await fs.realpath(root))) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself (by another name)");
     const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino }, ...(o.stateDir ? { rootPath: await fs.realpath(root) } : {}) };
     await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
     await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
@@ -197,6 +196,16 @@ export class SyncFolder {
     // the state is not on the folder's disk: the folder is checked by its path and identity (an unmounted disk's empty
     // mount point is another folder at the same path - it must pause, not look like every file was deleted)
     const st = external ? await rootCheck(fs, root, marker, o.confirmRoot) : await fs.lstat(root);
+    // a state folder inside the synced folder is sync's own path there: never scanned, never written from a record.
+    // Compared by real paths (a link, /tmp and /private/tmp, a Windows 8.3 name, NFD on macOS all name one folder)
+    let ownRel: string[] = [];
+    if (external) {
+      const rootReal = (await fs.realpath(root)).normalize("NFC");
+      const sdReal = (await fs.realpath(sd)).normalize("NFC");
+      if (sdReal === rootReal) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself");
+      const rel = relative(rootReal, sdReal);
+      if (rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel)) ownRel = [rel.split(sep).join("/").toLowerCase()];
+    }
     await lock(fs, sd);
     // copied elsewhere (another disk, a USB stick, a backup put back): a new replica identity, so the copy and the
     // original never run as one replica (PLAN.md 5)
@@ -216,6 +225,7 @@ export class SyncFolder {
     }
     const replica = new Replica({ meshId: o.meshId, folderId: fromHex(marker.folderId), owner: marker.owner, key: replicaKey(seed), ...(o.random ? { random: o.random } : {}) });
     const f = new SyncFolder(root, o, fs, marker, replica, copied);
+    f.ownRel = ownRel;
     await f.load();
     return f;
   }
@@ -349,6 +359,7 @@ export class SyncFolder {
   override(): Promise<string[]> {
     return this.exclusive(async () => {
       if (!this.replica.canWrite()) throw new SyncError("not_allowed", "this replica may not write to the folder");
+      await this.checkRoot();
       const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
       this.ignore = await this.loadIgnore();
       const disk = await this.scan(report, true);
@@ -381,6 +392,7 @@ export class SyncFolder {
    * paths. */
   revert(): Promise<string[]> {
     return this.exclusive(async () => {
+      await this.checkRoot();
       const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
       this.ignore = await this.loadIgnore();
       const disk = await this.scan(report, true);
@@ -443,8 +455,9 @@ export class SyncFolder {
     return this.exclusive(() => this.syncNow(o));
   }
 
-  private async syncNow(o: { full?: boolean }): Promise<SyncReport> {
-    const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+  /** Before anything scans: the folder is still the one synced - its marker there (default), or its path and identity
+   * (`stateDir`). A missing disk must pause, never look like every file was deleted. */
+  private async checkRoot() {
     if (this.o.stateDir) await rootCheck(this.fs, this.root, this.marker, false);
     else
       try {
@@ -452,6 +465,11 @@ export class SyncFolder {
       } catch {
         throw new SyncError("no_marker", "the folder's marker is gone (disk not there?): paused");
       }
+  }
+
+  private async syncNow(o: { full?: boolean }): Promise<SyncReport> {
+    const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+    await this.checkRoot();
     this.ignore = await this.loadIgnore();
     const disk = await this.scan(report, o.full);
     await this.record(disk, report);
@@ -722,7 +740,7 @@ export class SyncFolder {
     const real = await this.fs.realpath(dir);
     if (real !== this.rootReal && !real.startsWith(this.rootReal + sep)) throw Object.assign(new Error(`${dir} leads outside the folder`), { code: "escapes_folder" });
     // nor into sync's own folders by another name: realpath gives the long name of a Windows 8.3 alias (HROMAD~1)
-    if (real !== this.rootReal && this.own(relative(this.rootReal, real).split(sep).join("/"))) throw Object.assign(new Error(`${dir} is one of sync's own folders`), { code: "reserved" });
+    if (real !== this.rootReal && this.own(relative(this.rootReal, real).split(sep).join("/").normalize("NFC"))) throw Object.assign(new Error(`${dir} is one of sync's own folders`), { code: "reserved" });
   }
 
   private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {

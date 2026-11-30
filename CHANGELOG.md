@@ -11,7 +11,10 @@
   deleted. `confirmRoot: true` takes a moved folder at its new path (the same replica) or a replaced one (a copy, with a
   new replica identity).
 - A state folder inside the synced folder is sync's own path there: never scanned, never announced, never written from
-  a record. The case-sensitivity probe runs on the folder's own disk.
+  a record. It is found by real paths (a link on the way, `/tmp` and `/private/tmp`, a Windows 8.3 name, NFD names on
+  macOS), and `stateDir` naming the synced folder itself is refused (`bad_state_dir`). The case-sensitivity probe runs on the folder's own disk.
+- `override()` and `revert()` check the folder first, like a pass: on a folder that is gone or replaced they pause
+  instead of recording deletes or trashing another folder's files (the default layout had the same gap).
 - Nothing changes without `stateDir`: the format, the wire and the default layout are as in 0.5.0.
 
 ## 0.5.0 - 2026-11-30

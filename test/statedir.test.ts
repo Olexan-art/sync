@@ -4,7 +4,7 @@ import { test } from "node:test";
 import * as fsp from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { RIGHTS } from "../src/record.js";
 import { SyncFolder, type FolderOptions } from "../src/disk/folder.js";
 
@@ -132,5 +132,84 @@ test("0.5.1 stateDir: confirmRoot takes a replaced folder as a copy, and a moved
   assert.equal(c.copied, true);
   assert.notEqual(c.replica.principal, principal);
   await c.close();
+  await w.b.close();
+});
+
+test("0.5.1 stateDir: the folder itself is refused, by any name", async () => {
+  const d = await tmp();
+  await assert.rejects(SyncFolder.create(d, { meshId, stateDir: d }), code("bad_state_dir"));
+  await assert.rejects(SyncFolder.create(d, { meshId, stateDir: join(d, "x", "..") }), code("bad_state_dir"));
+  const link = join(await tmp(), "link");
+  await fsp.symlink(d, link, process.platform === "win32" ? "junction" : "dir");
+  await assert.rejects(SyncFolder.create(d, { meshId, stateDir: link }), code("bad_state_dir"));
+  assert.ok(!existsSync(join(d, "key")) && !existsSync(join(d, "folder.json")), "nothing written");
+});
+
+/** The state folder inside the folder, named so that a plain path comparison misses it: it must still be sync's own. */
+async function plantedStaysOut(rootFor: (real: string) => Promise<string>, stateRel: string) {
+  const real = await tmp();
+  const root = await rootFor(real);
+  const sd = join(real, ...stateRel.split("/")); // by the real path, while the folder is opened by another
+  const db = await tmp();
+  const ref: { a?: SyncFolder; b?: SyncFolder } = {};
+  const a = await SyncFolder.create(root, { meshId, stateDir: sd, fetch: (s) => ref.b!.localChunk(s) });
+  const b = await SyncFolder.join(db, { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner, fetch: (s) => ref.a!.localChunk(s) });
+  Object.assign(ref, { a, b });
+  await a.grant(b.replica.principal, RIGHTS.read | RIGHTS.write);
+  const round = async () => {
+    for (const [x, y] of [[a, b], [b, a]] as const) {
+      await x.sync();
+      await x.persist();
+      await y.receive(x.replica.records(), x.replica.stubs());
+      await y.sync();
+    }
+  };
+  await fsp.writeFile(join(real, "a.md"), "a");
+  await round();
+  assert.equal(await read(db, "a.md"), "a");
+  assert.ok(![...b.replica.view().keys()].some((p) => p.toLowerCase().startsWith(stateRel.toLowerCase())), `the state is not announced: ${[...b.replica.view().keys()]}`);
+  await fsp.mkdir(join(db, ...stateRel.split("/")), { recursive: true });
+  await fsp.writeFile(join(db, ...stateRel.split("/"), "key"), "planted");
+  const before = await read(sd, "key");
+  await round();
+  assert.equal(await read(sd, "key"), before, "the key is untouched");
+  await a.close();
+  await b.close();
+}
+
+test("0.5.1 stateDir inside: the folder opened through a link, the state named by its real path", async () => {
+  // a link to the folder itself is refused (not_a_folder); a link on the way to it is common (/tmp on macOS, a mapped
+  // folder): the folder is opened through it, the state named by the real path
+  await plantedStaysOut(async (real) => {
+    const link = join(await tmp(), "via");
+    await fsp.symlink(dirname(real), link, process.platform === "win32" ? "junction" : "dir");
+    return join(link, basename(real));
+  }, ".obsidian/data");
+});
+
+test("0.5.1 stateDir inside: a folder whose name starts with two dots", async () => {
+  await plantedStaysOut(async (real) => real, "..state");
+});
+
+test("0.5.1 stateDir: override and revert pause too when the folder is gone", async () => {
+  const w = await pair((_r, other) => join(other, "state"));
+  await fsp.writeFile(join(w.da, "keep.md"), "keep");
+  await w.round();
+  const parked = w.da + "-parked";
+  await fsp.rename(w.da, parked);
+  await fsp.mkdir(w.da);
+  await fsp.writeFile(join(w.da, "foreign.txt"), "not ours"); // another folder at the path, with a file of its own
+  await assert.rejects(w.a.override(), code("root_changed"));
+  await assert.rejects(w.a.revert(), code("root_changed"));
+  assert.equal(await read(w.da, "foreign.txt"), "not ours", "revert left the other folder alone");
+  await fsp.rm(join(w.da, "foreign.txt"));
+  assert.ok(w.a.replica.view().has("keep.md"), "nothing recorded as deleted");
+  await fsp.rmdir(w.da);
+  await fsp.rename(parked, w.da);
+  // the disk is back: nothing was touched - no change to record, the file still there and announced
+  const rep = await w.a.sync();
+  assert.deepEqual([rep.recorded, rep.trashed], [[], []], JSON.stringify(rep));
+  assert.equal(await read(w.da, "keep.md"), "keep");
+  await w.a.close();
   await w.b.close();
 });
