@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.0 - unreleased
+
+Large folders (PLAN.md 13). Additions only: the format and the wire do not change.
+
+- **A first scan is linear.** Each recorded change used to make the whole folder state be computed again: 4 000 files
+  took 145 s to record, 2.9 s now (bench/scale.ts, Windows). A recording pass computes the state once; how far each
+  actor is held and the newest counter seen are kept as records arrive instead of found by walking every record; the
+  accepted records of a path are looked up, not searched for. Receiving 4 000 records: 4.1 s -> 0.43 s.
+- **Signing a batch** computes every record's audit path at once (O(n log n); the same paths as before, tested against
+  the reference for every tree of 1 to 70 leaves).
+- **Writing new files**: no journal entry for a file that replaces nothing (a crash leaves a `.part` that is written
+  again next time), and one directory fsync per folder before the index names the files. Writing 4 000 files:
+  24 s -> 13 s.
+- **`sync({ paths })`**: look only at the paths a watcher or an editor names - and, for a folder, everything in it; the
+  rest of the folder is taken as the index has it. The result for those paths is what a full scan gives: new folders on
+  the way are added, a gone folder takes its subtree, a rename that only changes case is taken by the name the folder
+  really holds. `.hromada-ignore` among the paths scans everything; `paths: []` only applies what came in. Paths are
+  normalized (`\`, `./`, NFC); `..` and sync's own paths are refused. `normalizePath` is exported;
+  `SyncLink.syncNow({ paths })` passes them on.
+
 ## 0.5.1 - 2026-11-30
 
 - **`stateDir`**: a replica's own state (key, record log, index, journal, lock, marker) can live outside the synced

@@ -261,12 +261,12 @@ export class SyncLink {
   }
 
   /** Scans the folder, tells the peers, takes what they have, applies it. */
-  syncNow(): Promise<SyncReport> {
+  syncNow(o: { paths?: readonly string[] } = {}): Promise<SyncReport> {
     return this.seq(async () => {
       this.lastSync = Date.now();
-      const first = await this.folder.sync();
+      const first = await this.folder.sync(o);
       for (const dev of this.mesh.members().map((m) => m.dev)) await this.pullFrom(dev).catch(() => undefined);
-      const second = await this.folder.sync();
+      const second = await this.folder.sync(o);
       if (first.recorded.length || second.recorded.length) await this.pokeAll();
       return merge(first, second);
     });

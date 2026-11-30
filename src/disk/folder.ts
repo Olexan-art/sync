@@ -451,8 +451,10 @@ export class SyncFolder {
   // ---------- one cycle ----------
 
   /** Scans, records local changes, applies the folder's state to disk. `full` hashes every file whatever its size and
-   * times say (an integrity pass: run it now and then, PLAN.md 8). */
-  sync(o: { full?: boolean } = {}): Promise<SyncReport> {
+   * times say (an integrity pass: run it now and then, PLAN.md 8). `paths` (0.6): look only at these paths (and, for a
+   * folder, everything in it) - what a watcher or an editor says changed; the rest of the folder is taken as the index
+   * has it. `paths: []` only applies what came from the network. A change of `.hromada-ignore` scans everything. */
+  sync(o: { full?: boolean; paths?: readonly string[] } = {}): Promise<SyncReport> {
     return this.exclusive(() => this.syncNow(o));
   }
 
@@ -468,11 +470,11 @@ export class SyncFolder {
       }
   }
 
-  private async syncNow(o: { full?: boolean }): Promise<SyncReport> {
+  private async syncNow(o: { full?: boolean; paths?: readonly string[] }): Promise<SyncReport> {
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
     await this.checkRoot();
     this.ignore = await this.loadIgnore();
-    const disk = await this.scan(report, o.full);
+    const disk = o.paths && !o.full ? await this.scanPaths(report, o.paths) : await this.scan(report, o.full);
     await this.record(disk, report);
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
     // replica in `receive` mode announces nothing, a resolution neither)
@@ -517,43 +519,107 @@ export class SyncFolder {
 
   private async scan(report: SyncReport, full = false): Promise<Map<string, DiskEntry>> {
     const disk = new Map<string, DiskEntry>();
-    const walk = async (rel: string) => {
-      const entries = await this.fs.readdir(rel ? join(this.root, rel) : this.root);
-      for (const e of entries) {
-        const p = (rel ? `${rel}/${e.name}` : e.name).normalize("NFC");
-        const abs = join(this.root, rel, e.name);
-        const st = await this.fs.lstat(abs);
-        if (this.ignore.ignored(p, st.isDirectory())) continue;
-        try {
-          checkPath(p);
-        } catch {
-          report.skipped.push({ path: p, reason: "a path the format cannot carry" });
-          continue;
-        }
-        if (st.isSymbolicLink()) {
-          report.skipped.push({ path: p, reason: "a link (links are not synced)" });
-          continue;
-        }
-        if (st.isDirectory()) {
-          disk.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: this.index.get(p)?.vector ?? [] });
-          await walk(rel ? `${rel}/${e.name}` : e.name);
-        } else if (st.isFile()) {
-          const prev = this.index.get(p);
-          if (!full && prev && prev.type === "file" && prev.ctimeMs !== undefined && sameStat(st, prev)) {
-            disk.set(p, prev);
-            continue;
-          }
-          const h = await this.hash(abs);
-          if (!h) {
-            report.skipped.push({ path: p, reason: "changing while read (left for the next scan)" });
-            if (prev) disk.set(p, prev); // not a delete
-            continue;
-          }
-          disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: h.chunks, vector: prev?.vector ?? [] });
-        } else report.skipped.push({ path: p, reason: "not a file or a folder" });
+    await this.walk(disk, "", full, report);
+    return disk;
+  }
+
+  /** Everything under the folder `rel` ("" = the root) into `disk`. */
+  private async walk(disk: Map<string, DiskEntry>, rel: string, full: boolean, report: SyncReport): Promise<void> {
+    const entries = await this.fs.readdir(rel ? join(this.root, rel) : this.root);
+    for (const e of entries) {
+      const p = (rel ? `${rel}/${e.name}` : e.name).normalize("NFC");
+      if (await this.visit(disk, p, join(this.root, rel, e.name), await this.fs.lstat(join(this.root, rel, e.name)), full, report)) await this.walk(disk, rel ? `${rel}/${e.name}` : e.name, full, report);
+    }
+  }
+
+  /** One file or folder seen on disk into `disk`, as a scan takes it; true for a folder to go into. */
+  private async visit(disk: Map<string, DiskEntry>, p: string, abs: string, st: Stats, full: boolean, report: SyncReport): Promise<boolean> {
+    if (this.ignore.ignored(p, st.isDirectory())) return false;
+    try {
+      checkPath(p);
+    } catch {
+      report.skipped.push({ path: p, reason: "a path the format cannot carry" });
+      return false;
+    }
+    if (st.isSymbolicLink()) {
+      report.skipped.push({ path: p, reason: "a link (links are not synced)" });
+      return false;
+    }
+    if (st.isDirectory()) {
+      disk.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: this.index.get(p)?.vector ?? [] });
+      return true;
+    }
+    if (st.isFile()) {
+      const prev = this.index.get(p);
+      if (!full && prev && prev.type === "file" && prev.ctimeMs !== undefined && sameStat(st, prev)) {
+        disk.set(p, prev);
+        return false;
       }
+      const h = await this.hash(abs);
+      if (!h) {
+        report.skipped.push({ path: p, reason: "changing while read (left for the next scan)" });
+        if (prev) disk.set(p, prev); // not a delete
+        return false;
+      }
+      disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: h.chunks, vector: prev?.vector ?? [] });
+      return false;
+    }
+    report.skipped.push({ path: p, reason: "not a file or a folder" });
+    return false;
+  }
+
+  /** A scan of some paths only (0.6): the folder as the index has it, with these paths - and, for a folder, everything
+   * in it - read again from disk. The result is what a full scan would give for those paths: a path that is gone takes
+   * its subtree with it, a new path brings the folders above it that the index lacks, and on a disk that ignores case
+   * a path is taken by the name its folder really holds (a rename that only changes case). */
+  private async scanPaths(report: SyncReport, given: readonly string[]): Promise<Map<string, DiskEntry>> {
+    const scopes = new Set<string>();
+    for (const raw of given) {
+      const p = normalizePath(raw);
+      if (p === undefined) {
+        report.skipped.push({ path: String(raw), reason: "not a path inside the folder" });
+        continue;
+      }
+      if (p === "" || p.toLowerCase() === ".hromada-ignore") return this.scan(report); // the root, or the rules: all
+      if (this.own(p)) continue;
+      scopes.add(p);
+    }
+    const disk = new Map(this.index);
+    const drop = (p: string) => {
+      const was = disk.get(p);
+      disk.delete(p);
+      // only a folder has anything under it (the index holds a folder before what is in it)
+      if (was?.type === "dir") for (const k of [...disk.keys()]) if (k.startsWith(p + "/")) disk.delete(k);
     };
-    await walk("");
+    const queue = [...scopes];
+    const done = new Set<string>();
+    while (queue.length) {
+      const p = queue.shift()!;
+      if (done.has(p)) continue;
+      done.add(p);
+      drop(p);
+      // the folders on the way must be real folders (a full scan neither goes through a link nor into a file)
+      const segs = p.split("/");
+      let ok = true;
+      for (let i = 1; i < segs.length && ok; i++) {
+        const a = segs.slice(0, i).join("/");
+        const st = await this.fs.lstat(join(this.root, a)).catch(() => undefined);
+        if (!st?.isDirectory() || st.isSymbolicLink() || this.ignore.ignored(a, true)) ok = false;
+        else if (!disk.has(a)) await this.visit(disk, a, join(this.root, a), st, false, report);
+      }
+      if (!ok) continue;
+      const name = segs[segs.length - 1]!;
+      const parent = segs.slice(0, -1).join("/");
+      // the name as its folder holds it: on a disk that ignores case, lstat("Foo.md") also finds "foo.md"
+      const names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[]);
+      if (!names.includes(name)) {
+        for (const other of names) if (other.toLowerCase() === name.toLowerCase()) queue.push(parent ? `${parent}/${other}` : other);
+        continue; // gone (with its subtree), or only under another case
+      }
+      const st = await this.fs.lstat(join(this.root, p)).catch(() => undefined);
+      if (!st) continue;
+      if (await this.visit(disk, p, join(this.root, p), st, false, report)) await this.walk(disk, p, false, report);
+    }
     return disk;
   }
 
@@ -1052,6 +1118,18 @@ export class SyncFolder {
 }
 
 const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
+
+/** A path from outside (a watcher, an editor) as the folder's paths are written: `/` separators, no `./` or leading
+ * `/`, NFC. Undefined for one that leads out of the folder (`..`) or is absolute on another drive. */
+export function normalizePath(raw: string): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  let p = raw.normalize("NFC").split("\\").join("/");
+  if (/^[a-zA-Z]:/.test(p)) return undefined;
+  const segs = p.split("/").filter((x) => x !== "" && x !== ".");
+  if (segs.some((x) => x === "..")) return undefined;
+  p = segs.join("/");
+  return p;
+}
 
 /** With the state outside the folder: the folder must be there, at the same real path, and the same folder (device
  * and inode). Anything else pauses with `root_changed` - unless `confirm`, which takes it as a copy. On a file system
