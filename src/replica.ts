@@ -104,6 +104,23 @@ export class Replica {
 
   // ---------- state ----------
 
+  /** The accepted records of one path (built once per state, not a walk over every record for each path). */
+  acceptedAt(path: string): readonly Held[] {
+    const st = this.state();
+    if (this.byPath?.st !== st) {
+      const map = new Map<string, Held[]>();
+      for (const h of st.accepted) {
+        if (h.rec.path === undefined) continue;
+        const list = map.get(h.rec.path);
+        if (list) list.push(h);
+        else map.set(h.rec.path, [h]);
+      }
+      this.byPath = { st, map };
+    }
+    return this.byPath.map.get(path) ?? [];
+  }
+  private byPath?: { st: State; map: Map<string, Held[]> };
+
   state(): State {
     if (!this.cache) {
       this.cache = computeState(this.folder, [...this.store.values()].flat(), this.evidence());
@@ -200,6 +217,7 @@ export class Replica {
   private heldCounter(actor: string, counter: number) {
     let p = this.prefixes.get(actor);
     if (!p) this.prefixes.set(actor, (p = { cs: new Set(), n: 0 }));
+    if (counter <= p.n) return; // a second branch or a stub of a counter already counted: nothing to keep
     p.cs.add(counter);
     while (p.cs.has(p.n + 1)) p.cs.delete(++p.n);
   }
@@ -495,7 +513,7 @@ export class Replica {
     if (s.rec.counter > (this.seenMax.get(a) ?? 0)) this.seenMax.set(a, s.rec.counter);
     this.heldCounter(a, s.rec.counter);
     // inside a batch only this replica's own records arrive here (author); the state is recomputed when it ends
-    if (!this.frozen || !equalBytes(s.rec.replicaId, this.key.replicaId)) this.cache = undefined;
+    if (!this.frozen || !equalBytes(s.rec.replicaId, this.key.replicaId) || (s.rec.kind !== "put" && s.rec.kind !== "delete" && s.rec.kind !== "close")) this.cache = undefined;
     return true;
   }
 

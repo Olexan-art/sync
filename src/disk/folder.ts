@@ -367,7 +367,7 @@ export class SyncFolder {
       const out: string[] = [];
       const every = (p: string) => {
         this.replica.resolveConflicts(new Set([p]));
-        return merge(...[...this.replica.state().accepted].filter((h) => h.rec.path === p).map((h) => h.rec.vector ?? []));
+        return merge(...this.replica.acceptedAt(p).map((h) => h.rec.vector ?? []));
       };
       const paths = [...new Set([...disk.keys(), ...view.keys()])].filter((p) => !this.own(p) && !this.ignore.ignored(p, (disk.get(p) ?? view.get(p))?.type === "dir"));
       for (const p of paths.filter((x) => disk.has(x)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))) {
@@ -489,6 +489,14 @@ export class SyncFolder {
   /** Folders that received new files this pass: each made durable once, before the index names those files (a file
    * the index names but a power cut lost would otherwise look deleted here). */
   private readonly unsyncedDirs = new Set<string>();
+  /** `dir` got a new entry - and so may every folder above it that `mkdir` just made: all of them up to the root. */
+  private unsynced(dir: string) {
+    const root = resolve(this.root);
+    for (let d = resolve(dir); d.length >= root.length; d = dirname(d)) {
+      this.unsyncedDirs.add(d);
+      if (d === root || dirname(d) === d) break;
+    }
+  }
   private async syncDirs() {
     for (const d of this.unsyncedDirs) await this.fs.syncDir(d);
     this.unsyncedDirs.clear();
@@ -666,7 +674,7 @@ export class SyncFolder {
     // a conflict on the path is recorded first (write and remove would do it anyway, after the basis was taken)
     this.replica.resolveConflicts(new Set([p]));
     const want = keyOf(i);
-    const same = [...this.replica.state().accepted].filter((h) => h.rec.path === p && h.rec.kind !== "delete" && keyOf({ type: h.rec.type!, size: h.rec.size ?? 0, exec: !!h.rec.exec, ...(h.rec.sha256 ? { sha256: h.rec.sha256 } : {}) }) === want);
+    const same = this.replica.acceptedAt(p).filter((h) => h.rec.kind !== "delete" && keyOf({ type: h.rec.type!, size: h.rec.size ?? 0, exec: !!h.rec.exec, ...(h.rec.sha256 ? { sha256: h.rec.sha256 } : {}) }) === want);
     return merge(fromHexRefs(i.vector), ...same.map((h) => h.rec.vector ?? []));
   }
 
@@ -741,6 +749,7 @@ export class SyncFolder {
           }
           await this.inside(join(this.root, p, ".."));
           await this.fs.mkdir(join(this.root, p));
+          this.unsynced(join(this.root, p));
           const st = await this.fs.lstat(join(this.root, p));
           this.index.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) });
           report.applied.push(p);
@@ -904,7 +913,7 @@ export class SyncFolder {
     if (trash) {
       await this.fs.syncDir(dir);
       await this.journalDone(id);
-    } else this.unsyncedDirs.add(dir); // made durable once per folder, before the index that names the file is written
+    } else this.unsynced(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
     this.index.set(p, { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: v.chunks.map((c) => [c.len, hex(c.sha)]), vector: toHexRefs(v.vector) });
