@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.1 - unreleased
+
+- **`trashBurstMs`** (`FolderOptions`, also in `syncFolder` and `accept`): an app where people type into synced files
+  (a notes editor) can keep the trash from filling with every save of someone typing on another computer. A file the
+  network replaces again within that long of the version already kept in the trash keeps only the version from before
+  the burst; the in-between versions are not kept. **Off by default**: without it every replaced version is kept, as the
+  guarantee says. The replace itself is unchanged (journal, the old version moved to the trash, the new one renamed in,
+  fsync, the journal entry closed); only then is the in-between version removed from the trash, so a crash never leaves
+  a replace half done.
+
 ## 0.6.0 - 2026-11-30
 
 Large folders (PLAN.md 13). Additions only: the format and the wire do not change.

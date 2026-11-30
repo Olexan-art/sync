@@ -56,6 +56,10 @@ export interface FolderOptions {
   /** With `stateDir`: the folder at the path really was replaced (restored, recreated) - take it as a copy, with a new
    * replica identity, instead of pausing. */
   confirmRoot?: boolean;
+  /** 0.6.1: a file the network replaces again within this long (ms) of the version already kept in the trash for its
+   * path keeps only that first version: the in-between ones of someone typing on another computer are not kept. Off by
+   * default (0): every replaced version is kept, as the guarantee says; an editor app may turn it on (60 000). */
+  trashBurstMs?: number;
   /** Gets a chunk from elsewhere (the transport) when neither the folder nor the trash has it. */
   fetch?: (sha256: Uint8Array) => Promise<Uint8Array | undefined>;
   fs?: DiskFs;
@@ -435,6 +439,24 @@ export class SyncFolder {
       await this.syncNow({});
       return out;
     });
+  }
+
+  /** A burst of replacements of one file (someone typing on another computer) keeps the version from before the burst:
+   * the one just moved to the trash goes when the trash already holds a version of that path from less than
+   * `trashBurstMs` ago. Runs after the replace's journal entry is closed, so a crash never leaves a replace half done. */
+  private async coalesceTrash(p: string) {
+    const burst = this.o.trashBurstMs ?? 0;
+    if (burst <= 0) return;
+    const last = this.trash[this.trash.length - 1];
+    if (!last || last.path !== p) return;
+    const earlier = this.trash.slice(0, -1).filter((t) => t.path === p).pop();
+    if (!earlier || last.time - earlier.time >= burst) return;
+    try {
+      await this.fs.rm(join(this.root, last.trash));
+      this.trash.pop();
+    } catch {
+      // still in the trash: kept, which is the safe side
+    }
   }
 
   /** A local file that met a network change in `receive` mode moves aside: `name.local-<UTC time>.ext`. */
@@ -1088,6 +1110,7 @@ export class SyncFolder {
     if (trash) {
       await this.fs.syncDir(dir);
       await this.journalDone(id);
+      await this.coalesceTrash(p); // only once the replace is complete and durable
     } else this.unsynced(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
