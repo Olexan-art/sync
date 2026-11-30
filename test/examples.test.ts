@@ -15,6 +15,9 @@ const expect: Record<string, RegExp[]> = {
   "04-restore-from-backup.mjs": [/versions kept: 2/, /pc and laptop agree: true/],
   "05-two-real-folders.mjs": [/pc has: notes\.md, photos, photos\/cat\.jpg/, /2 versions of notes\.md on each side/, /moved to its trash/, /same files on both: true/],
   "07-jsonld-site-sync.mjs": [/crawler: 500 pages, 500 with JSON-LD/, /repeats: .*Organization x1000/, /catalog\.rpk [\d.]+ KB \((?:[3-9]|\d{2,})x smaller than the JSON\)/, /laptop: catalog\.rpk arrived over the mesh, 500 pages, the same: true/, /\(3 of 500 pages changed\)/, /laptop rebuilt day 2 exactly: true/, /alert: \/product\/42 lost its price in JSON-LD/],
+  "08-nas-receive.mjs": [/nas: offered "Documents" by laptop, mode receive/, /nas has report\.txt: Q3 report/, /nas may write: false/, /laptop sees nas-notes\.txt: false/, /nas trash: report\.txt/],
+  "09-publish-send.mjs": [/published v1 to: web1, web2/, /both serve v2: true/, /web1 kept its hotfix as index\.local-<time>\.html: <h1>v1 hotfix<\/h1>/, /publisher still has: <h1>v2<\/h1>/],
+  "10-guest-until.mjs": [/guest: offered mode receive/, /guest has slides\.pdf: the slides/, /after until - guest has notes\.txt: false, still has slides\.pdf: true/],
   "06-over-the-mesh.mjs": [/pc has notes.md: written on the laptop/, /laptop sees the edit: edited on the pc/, /peers of the laptop: 1/],
 };
 

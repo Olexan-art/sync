@@ -243,7 +243,7 @@ they settle as one (5.3).
 ## 6. Over a hromada mesh
 
 Replicas talk over a [hromada](https://github.com/Olexan-art/hromada) mesh: hromada authenticates every member device
-and encrypts every connection; sync adds four calls, served once per mesh and addressed to a folder by its id (32 hex).
+and encrypts every connection; sync adds five calls, served once per mesh and addressed to a folder by its id (32 hex).
 Bodies are JSON; byte strings are base64. Everything else on the wire is hromada's and does not change.
 
 **Hello** (`pvm-sync-hello`, `{folder, replica, sig}` -> `{replica, sig}`). Each side proves which replica of the
@@ -280,6 +280,25 @@ SHA-256, under the same rule as the index. The receiver checks the hash before i
 **Poke** (`pvm-sync-poke`, `{folder}` -> `{}`). "I recorded something": the callee pulls from the caller and applies.
 Ignored from a device that may not read. A replica that pulls something new applies it and pokes its other peers, so a
 change travels on to members its author never meets; it ends, since a pull that brings nothing pokes no one.
+
+**Offer** (`pvm-sync-offer`, `{folder, owner, mode, rights, until?, label?}` -> `{}` | `{already: true}` |
+`{refused}`; 0.5). An owner invites a device: `folder` and `owner` are what the device needs to join (32 and 64 hex),
+`mode` the mode offered (`both`, `send`, `receive`), `rights` the bits it brings (`receive`: read; `both` and
+`send`: read and write), `until` when they end (ms since 1970), `label` a name to show (200 characters at most). An
+offer writes nothing: the receiving program is told and joins only if it accepts; a device that listens to no offers
+answers `{refused: "no_listener"}` (an answer, not an error, so the owner can tell), and one that already runs a replica
+of the folder answers `{already: true}` (the owner then says hello to it at once). The owner keeps the offer for a week,
+bound to the device the mesh authenticated. When a replica proves itself from that device - a hello either way - and
+may not read yet, the owner grants **that replica's key** the rights offered (an ordinary signed `acl` record, 5.2),
+once; the offer is then used up. A replica from any other device gets nothing from it. The principal stays the replica
+key: no new record kind and no change to hromada.
+
+**Whom a replica serves** (0.5, local policy). A link may be given `with`: member names or device ids, each with a mode
+and an optional `until`. On an owner every member named there is offered the folder. On any replica, with `with` set,
+the index, chunks and pokes are answered only for the members named there and for the folder's owners, on top of the
+folder's own rule above; without it, for everyone the folder allows. A name two members share matches neither (use the
+device id). This is deliberately local: two replicas may serve different sets, and a change still travels through any
+replica that serves both sides.
 
 A link pulls from every member it has not met yet when the member list changes (hromada 5.6 `mesh.onMembers`, or by
 polling on older versions; a member not met yet is tried again after 0.5 s, then twice as long each time, up to the poll interval), and on

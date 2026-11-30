@@ -18,8 +18,9 @@ service, and `explain()` (stage 0.7) will say why every decision was made.
 
 ## Status
 
-Version 0.4: real folders kept in step between the members of a hromada mesh. Folder modes, invitations and a CLI come
-next ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
+Version 0.5: real folders kept in step between the members of a hromada mesh, with the modes `both`, `send` and
+`receive`, invitations and guests with `until`. A CLI, `status` and `explain` come next
+([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
 ## What the engine guarantees
 
@@ -36,7 +37,7 @@ next ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1
 
 ## How it was tested
 
-- 88 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 100 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -47,15 +48,18 @@ next ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1
   random edits, deletes, syncs, exchanges and restarts converge with every written content kept (200 worlds clean).
 - **Over a real mesh** (0.4): two replicas editing, a member with no grant, a late joiner, a forged and a replayed
   hello, a revoked replica - each security test checked to fail when its guard is removed.
+- **Modes and invitations** (0.5): `receive` and `send` on real folders, `override` and `revert`; an offer nobody
+  accepted, a device that knows the folder id but was not invited, a guest past `until`, `with` limiting whom a
+  replica serves - each guard checked the same way.
 
 ```sh
-npm ci && npm run build && npm test             # 88 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 100 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
 ## Examples you can run
 
-[examples/](examples/): seven whole programs of about 30 lines, run by the tests on every change.
+[examples/](examples/): ten whole programs of about 30 lines, run by the tests on every change.
 
 | File | What it shows |
 |---|---|
@@ -66,6 +70,9 @@ FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 | [05-two-real-folders.mjs](examples/05-two-real-folders.mjs) | Two real folders: files and folders arrive, an edit on both keeps both, a delete goes to the trash |
 | [06-over-the-mesh.mjs](examples/06-over-the-mesh.mjs) | Two members of a hromada mesh: a file and its edit travel over the encrypted connections |
 | [07-jsonld-site-sync.mjs](examples/07-jsonld-site-sync.mjs) | All three libraries: crawl a site's JSON-LD from its sitemap (WordPress, Shopify, anything), pack it with recpack, keep it on a second machine; day 2 only a small diff travels and a lost price is reported |
+| [08-nas-receive.mjs](examples/08-nas-receive.mjs) | A NAS invited by the laptop: it takes every change in `receive` mode with reading rights only, keeps its own files, and a delete lands in its trash |
+| [09-publish-send.mjs](examples/09-publish-send.mjs) | A site published to two servers: the publisher in `send` mode, the servers in `receive`; a hotfix on a server steps aside as a local copy when the next version comes |
+| [10-guest-until.mjs](examples/10-guest-until.mjs) | A guest invited with `until`: it reads until then, gets nothing new after, and keeps what it copied |
 
 ```js
 import { Replica, replicaKey, RIGHTS } from "@hromada/sync";
@@ -76,15 +83,14 @@ work.receiveRecords(home.records());            // verified and merged, in any o
 work.view();                                    // Map path -> entry, the same on every machine
 ```
 
-Over a mesh, a real folder on each machine:
+Over a mesh, a real folder on each machine - the owner names who gets it, the others accept:
 
 ```js
-import { joinMesh } from "hromada/mesh";
-import { SyncFolder, linkFolder } from "@hromada/sync";
-const mesh = await joinMesh(invite, { name: "pc" });
-const docs = await SyncFolder.join("/home/me/docs", { meshId: new TextEncoder().encode(mesh.id), folderId, owner });
-const link = linkFolder(docs, mesh, { every: 5000 }); // pulls from members as they come, syncs every 5 s
-await link.syncNow();                                 // or right now
+import { syncFolder, onOffer, accept } from "@hromada/sync";
+// on the laptop: share ~/docs with the NAS (a copy, reading only) and the pc (both ways)
+const docs = await syncFolder(mesh, { path: "/home/me/docs", with: { nas: "receive", pc: "both" }, every: 5000 });
+// on the NAS: take the invitation from the laptop
+onOffer(mesh, async (offer) => { if (offer.fromName === "laptop") await accept(mesh, offer, { path: "/volume1/docs" }); });
 ```
 
 ## Documents

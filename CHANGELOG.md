@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0 - unreleased
+
+Modes, invitations and one call for a folder on a mesh (PLAN.md 4, 15). Additions only: the format, the records and the
+four calls of 0.4 do not change; one call is added.
+
+- **Modes** `both`, `send`, `receive` (`FolderOptions.mode`, `folder.mode`, `setMode`). `send`: its changes are
+  announced, the others' never written to its disk; `override()` makes what its disk holds the newest version of every
+  path. `receive`: the others' changes are applied, its own stay on its disk unannounced; a local edit that meets a
+  change from the network is moved aside as `name.local-<time>.ext` before the network's version is written; `revert()`
+  puts the local changes in the trash and takes the network's state.
+- **Invitations** (`pvm-sync-offer`, SPEC 6). An owner offers a folder with `link.share(dev, {mode, until, label})` or
+  by naming members in `with`; the invited program hears it with `onOffer(mesh, fn)` and joins with
+  `accept(mesh, offer, {path})`. Nothing is written without that. The rights offered (`receive`: read; `both`/`send`:
+  read and write; optional `until`) go to the replica key that first proves itself from the device invited, once,
+  within a week.
+- **`with`**: `{ nas: "receive", laptop: "both", guest: { mode: "receive", until } }`, by member name or device id. On
+  an owner it invites; on any replica it is whom it serves (the members named and the owners).
+- **`syncFolder(mesh, {path, id?, mode?, with?})`** opens the synced folder at `path` or creates a new one, and links
+  it; with `id` it only opens, so a missing marker (an unmounted disk) is an error, never a new folder.
+  `link.close()` stops the link and closes the folder. `SyncFolder.grant()` grants and writes the log in turn with the
+  passes.
+- Examples 08 (a NAS in `receive`), 09 (publishing in `send` to two servers), 10 (a guest with `until`); 12 new
+  tests, each guard of the invitations checked to fail its test when removed.
+
 ## 0.4.3 - 2026-11-30
 
 - **0.4.2 was published without its compiled code.** The tarball held the docs and examples but not `dist/`, so

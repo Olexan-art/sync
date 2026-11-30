@@ -1,6 +1,6 @@
 # Security
 
-**Status: 0.4 - real folders over a hromada mesh.** This file states the model the engine, the disk layer and the
+**Status: 0.5 - modes, invitations and `with` over a hromada mesh.** This file states the model the engine, the disk layer and the
 transport enforce, and their limits.
 
 ## What the engine enforces
@@ -42,10 +42,18 @@ transport enforce, and their limits.
   revoked replica gets nothing written after the revoke reaches the replica it asks.
 - Everything received is checked as before: record signatures and proofs by the engine, chunk hashes by the folder.
   A peer can withhold or delay, not forge.
+- **Invitations** (0.5): an offer writes nothing on the invited device until its program accepts. Only an owner
+  invites, and the rights go to the replica key that first proves itself (signed hello) from the very device the offer
+  was made to, once, within a week; a replica on any other device, even one that knows the folder id and the owner,
+  gets nothing. A member that is offered a folder learns its id, its owner and its label - nothing of its contents.
+- **`with`** narrows whom a replica serves (the named members and the owners); it never widens what the folder allows.
+- **Modes** are local: a `receive` replica announces none of its own changes (they stay on its disk), a `send` replica
+  writes nothing of the others' to its disk; neither changes what the others accept, which the ACL decides.
 
 ## Not yet, by design of the stages
 
-- Slot attestation: the principal is the replica key; a device removed from the mesh is cut off by hromada.
+- The principal is the replica key (kept at 0.5: no change to the format or to hromada). A device removed from the
+  mesh is cut off by hromada; a device's other replicas are separate principals.
 - A local process that can already write into the folder (and could swap a directory between the check and the
   write) is outside the threat model, as PLAN.md says.
 - A guest keeps whatever it already copied; nothing can delete it remotely.

@@ -106,9 +106,11 @@ taken; they stay on A's disk and can be taken if A is let back in. `until` for r
 **Invitations.** `share` sends `pvm-sync-offer`; the other side confirms with `accept`. Nothing is written to a disk
 without its owner's consent; a folder syncs between two replicas only when each has a grant for the other.
 
-**Principal.** `mainDevId`. hromada 5.6 adds a slot attestation: the main key signs
-`"hromada-slot/1" | meshId | mainDevId | slotDevId | slot`. Access holds only while neither the slot nor `mainDevId`
-is revoked; `revoke(mainDevId)` switches off all 8 slots. Duplicate device names give a warning.
+**Principal.** The replica key (decided at 0.5). An invitation is bound to the mesh device it was made to, and the
+rights go to the replica key that device proves in its hello (SPEC 6), so a grant names exactly one replica. This needs
+no new record kind and no change to hromada. The earlier idea - `mainDevId` with a slot attestation signed by the main
+key, `revoke(mainDevId)` switching off all 8 slots - would need a hromada wire addition and is not in v1; a device
+removed from the mesh is cut off by hromada today. Duplicate device names in `with` give a warning and match neither.
 
 ## 5. Replica identity
 
@@ -339,7 +341,20 @@ joiner, a replica coming back, a forged and a replayed hello, a revoked replica,
 
 Left: slot attestation (the principal is still the replica key; a member removed from the mesh loses its connection,
 which is what cuts it off today); the index re-sorts every record it holds on each page (fine at 0.4 sizes, made
-incremental at 0.6); the per-device modes and the `syncFolder(mesh, ...)` API of section 15 (0.5).
+incremental at 0.6); the per-device modes and the `syncFolder(mesh, ...)` API of section 15 (0.5, done: 18c).
+
+## 18c. What 0.5 delivered, and what it left
+
+Delivered: the modes `both`, `send`, `receive` on real folders (`setMode`, `override()`, `revert()`, a local edit
+that meets the network's in `receive` mode moved aside as `name.local-<time>.ext`); invitations - `pvm-sync-offer`,
+`onOffer` and `accept` on the invited side, `share()` and `with` on the owner, rights granted to the replica key that
+proves itself from the device invited; `with` as whom a replica serves; `syncFolder(mesh, {path, id, mode, with})`;
+examples 08 (a NAS in `receive`), 09 (publishing in `send` to two servers), 10 (a guest with `until`); every guard of
+the invitations checked to fail its test when removed.
+
+Left: the principal stays the replica key (section 4); offers wait in memory (a restarted owner offers again to the
+members `with` names); `until` for writing is enforced when an owner calls `expireGrants` (no timer yet); the status,
+`explain` and CLI of sections 14-15 (0.7).
 
 ## 19. Not in v1
 
@@ -349,8 +364,8 @@ phones; a tray GUI; encoding names that are impossible on an OS.
 
 ## 20. Open questions and risks
 
-1. Whether extra hromada slots are reachable - still open: 0.4 binds a replica to one mesh device; slots wait for 0.5.
-2. How today's `revoke` treats slots - open with 1; removing a member from the mesh cuts its connection.
+1. (closed in 0.5) Extra hromada slots: not needed - the principal is the replica key, bound to its device by the hello.
+2. (closed in 0.5) `revoke` and slots: a revoke names one replica key; removing a member from the mesh cuts its connection.
 3. The memory budget at 100 000 files - measured at 0.6; the index moves partly to disk if needed.
 4. Unstable inodes on FAT/exFAT - an extra rescan, never data loss.
 5. The cost of ed25519 and Merkle on a large first scan - measured at 0.6.
