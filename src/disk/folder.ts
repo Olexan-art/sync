@@ -1006,7 +1006,8 @@ const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join
 
 /** With the state outside the folder: the folder must be there, at the same real path, and the same folder (device
  * and inode). Anything else pauses with `root_changed` - unless `confirm`, which takes it as a copy. On a file system
- * with no inode numbers (FAT) an empty folder where the index knew files is caught by the mass-delete stop. */
+ * with no inode numbers (FAT), or a folder deleted and made again that got the same inode back, an empty folder
+ * where the index knew files is caught by the mass-delete stop. */
 async function rootCheck(fs: DiskFs, root: string, marker: Marker, confirm?: boolean) {
   let st: Awaited<ReturnType<DiskFs["lstat"]>>;
   try {

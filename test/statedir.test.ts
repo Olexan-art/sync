@@ -122,8 +122,11 @@ test("0.5.1 stateDir: confirmRoot takes a replaced folder as a copy, and a moved
   const m2 = await SyncFolder.open(moved, { meshId, stateDir: w.sd });
   await m2.close();
   // replaced by another folder at the same path: confirmed, it is a copy with a new identity
+  // (made while the old one still exists: a folder deleted and made again at once can get the same inode back - ext4
+  // does - and then nothing can tell them apart; a disk unmounted under its mount point has another device anyway)
+  const other = await tmp();
   await fsp.rm(moved, { recursive: true });
-  await fsp.mkdir(moved);
+  await fsp.rename(other, moved);
   await assert.rejects(SyncFolder.open(moved, { meshId, stateDir: w.sd }), code("root_changed"));
   const c = await SyncFolder.open(moved, { meshId, stateDir: w.sd, confirmRoot: true });
   assert.equal(c.copied, true);
