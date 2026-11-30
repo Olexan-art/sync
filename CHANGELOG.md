@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.0 - unreleased
+## 0.5.0 - 2026-11-30
 
 Modes, invitations and one call for a folder on a mesh (PLAN.md 4, 15). Additions only: the format, the records and the
 four calls of 0.4 do not change; one call is added.
