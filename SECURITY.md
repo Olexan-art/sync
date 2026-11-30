@@ -46,6 +46,9 @@ transport enforce, and their limits.
   invites, and the rights go to the replica key that first proves itself (signed hello) from the very device the offer
   was made to, once, within a week; a replica on any other device, even one that knows the folder id and the owner,
   gets nothing. A member that is offered a folder learns its id, its owner and its label - nothing of its contents.
+- **`stateDir`** (0.5.1): with the state outside the folder, a folder that is gone or replaced pauses (`root_changed`)
+  rather than being taken as emptied; a state folder inside the synced folder is refused as a target of any record, so
+  no replica can plant a key or a log there.
 - **`with`** narrows whom a replica serves (the named members and the owners); it never widens what the folder allows.
 - **Modes** are local: a `receive` replica announces none of its own changes (they stay on its disk), a `send` replica
   writes nothing of the others' to its disk; neither changes what the others accept, which the ACL decides.

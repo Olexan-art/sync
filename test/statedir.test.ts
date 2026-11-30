@@ -1,0 +1,133 @@
+// 0.5.1: the state outside the synced folder (stateDir) - an app's data folder, another disk.
+import { strict as assert } from "node:assert";
+import { test } from "node:test";
+import * as fsp from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { RIGHTS } from "../src/record.js";
+import { SyncFolder, type FolderOptions } from "../src/disk/folder.js";
+
+const meshId = new TextEncoder().encode("statedir");
+const tmp = () => fsp.mkdtemp(join(tmpdir(), "hsync-sd-"));
+const read = (d: string, p: string) => fsp.readFile(join(d, p), "utf8").catch(() => undefined);
+const code = (c: string) => (e: { code?: string }) => e.code === c;
+
+/** `a` keeps its state at `stateDir` (outside, or inside its folder); `b` is an ordinary replica. */
+async function pair(stateFor: (root: string, other: string) => string, extra: Partial<FolderOptions> = {}) {
+  const [da, db, elsewhere] = [await tmp(), await tmp(), await tmp()];
+  const sd = stateFor(da, elsewhere);
+  const ref: { a?: SyncFolder; b?: SyncFolder } = {};
+  const a = await SyncFolder.create(da, { meshId, stateDir: sd, fetch: (s) => ref.b!.localChunk(s), ...extra });
+  const b = await SyncFolder.join(db, { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner, fetch: (s) => ref.a!.localChunk(s) });
+  Object.assign(ref, { a, b });
+  await a.grant(b.replica.principal, RIGHTS.read | RIGHTS.write);
+  const round = async () => {
+    for (const [x, y] of [[ref.a!, ref.b!], [ref.b!, ref.a!]] as const) {
+      await x.sync();
+      await x.persist();
+      await y.receive(x.replica.records(), x.replica.stubs());
+      await y.sync();
+    }
+  };
+  return { a, b, da, db, sd, ref, round };
+}
+
+test("0.5.1 stateDir: no state file in the folder; files travel; the trash stays in the folder; it opens again", async () => {
+  const w = await pair((_r, other) => join(other, "state"));
+  assert.ok(!existsSync(join(w.da, ".hromada")), "no .hromada in the folder");
+  assert.ok(existsSync(join(w.sd, "folder.json")) && existsSync(join(w.sd, "key")) && existsSync(join(w.sd, "lock")));
+  assert.equal(w.a.stateDir, w.sd);
+  await fsp.writeFile(join(w.db, "note.md"), "from b");
+  await w.round();
+  assert.equal(await read(w.da, "note.md"), "from b");
+  await fsp.rm(join(w.db, "note.md"));
+  await w.round();
+  assert.ok(!existsSync(join(w.da, "note.md")));
+  assert.ok(existsSync(join(w.da, ".hromada-trash")), "the trash is in the folder (a rename never crosses disks)");
+  assert.ok(!existsSync(join(w.sd, ".hromada-trash")));
+  assert.deepEqual((await fsp.readdir(w.da)).sort(), [".hromada-trash"], "nothing else of sync's in the folder");
+  const principal = w.a.replica.principal;
+  await w.a.close();
+  const again = await SyncFolder.open(w.da, { meshId, stateDir: w.sd });
+  assert.equal(again.replica.principal, principal, "the same replica");
+  assert.equal(again.copied, false);
+  await assert.rejects(SyncFolder.open(w.da, { meshId }), code("no_marker"), "without stateDir it is not a synced folder");
+  await again.close();
+  await w.b.close();
+});
+
+test("0.5.1 stateDir inside the folder: never synced, never written from a record", async () => {
+  const w = await pair((root) => join(root, ".obsidian", "plugins", "sync", "data"));
+  await fsp.writeFile(join(w.da, "a.md"), "a");
+  await w.round();
+  assert.equal(await read(w.db, "a.md"), "a");
+  assert.ok(![...w.b.replica.view().keys()].some((p) => p.toLowerCase().includes("plugins/sync/data")), "the state is not announced");
+  // b writes files at the state folder's path: a refuses them there (b may hold them, they are ordinary files for it)
+  await fsp.mkdir(join(w.db, ".obsidian", "plugins", "sync", "data"), { recursive: true });
+  await fsp.writeFile(join(w.db, ".obsidian", "plugins", "sync", "data", "key"), "planted");
+  await fsp.writeFile(join(w.db, ".obsidian", "plugins", "sync", "data", "Extra.txt"), "planted");
+  const keyBefore = await read(w.sd, "key");
+  await w.round();
+  assert.equal(await read(w.sd, "key"), keyBefore, "the key is untouched");
+  assert.ok(!existsSync(join(w.sd, "Extra.txt")), "nothing written into the state folder");
+  await w.a.close();
+  await w.b.close();
+});
+
+test("0.5.1 stateDir: a folder that is gone, or another one at its path, pauses - nothing is taken as deleted", async () => {
+  const w = await pair((_r, other) => join(other, "state"));
+  await fsp.writeFile(join(w.da, "keep.md"), "keep");
+  await w.round();
+  assert.equal(await read(w.db, "keep.md"), "keep");
+  await w.a.close();
+  // the disk is unmounted: the folder is not there
+  const parked = w.da + "-parked";
+  await fsp.rename(w.da, parked);
+  await assert.rejects(SyncFolder.open(w.da, { meshId, stateDir: w.sd }), code("root_changed"));
+  // its empty mount point appears at the same path
+  await fsp.mkdir(w.da);
+  await assert.rejects(SyncFolder.open(w.da, { meshId, stateDir: w.sd }), code("root_changed"));
+  await fsp.rmdir(w.da);
+  // the disk comes back: it opens, the file is still everywhere
+  await fsp.rename(parked, w.da);
+  const back = await SyncFolder.open(w.da, { meshId, stateDir: w.sd });
+  w.ref.a = back;
+  assert.equal(back.copied, false);
+  await w.round();
+  assert.equal(await read(w.db, "keep.md"), "keep", "nothing was deleted on the other replica");
+  // while open: the folder goes away under it - the pass pauses
+  await fsp.rename(w.da, parked);
+  await assert.rejects(back.sync(), code("root_changed"));
+  await fsp.mkdir(w.da);
+  await assert.rejects(back.sync(), code("root_changed"));
+  await fsp.rmdir(w.da);
+  await fsp.rename(parked, w.da);
+  await back.close();
+  await w.b.close();
+});
+
+test("0.5.1 stateDir: confirmRoot takes a replaced folder as a copy, and a moved one at its new path", async () => {
+  const w = await pair((_r, other) => join(other, "state"));
+  const principal = w.a.replica.principal;
+  await w.a.close();
+  // moved (same disk, same folder): refused at the new path until confirmed; then the same replica
+  const moved = w.da + "-moved";
+  await fsp.rename(w.da, moved);
+  await assert.rejects(SyncFolder.open(moved, { meshId, stateDir: w.sd }), code("root_changed"));
+  const m = await SyncFolder.open(moved, { meshId, stateDir: w.sd, confirmRoot: true });
+  assert.equal(m.copied, false);
+  assert.equal(m.replica.principal, principal, "a move keeps the replica");
+  await m.close();
+  const m2 = await SyncFolder.open(moved, { meshId, stateDir: w.sd });
+  await m2.close();
+  // replaced by another folder at the same path: confirmed, it is a copy with a new identity
+  await fsp.rm(moved, { recursive: true });
+  await fsp.mkdir(moved);
+  await assert.rejects(SyncFolder.open(moved, { meshId, stateDir: w.sd }), code("root_changed"));
+  const c = await SyncFolder.open(moved, { meshId, stateDir: w.sd, confirmRoot: true });
+  assert.equal(c.copied, true);
+  assert.notEqual(c.replica.principal, principal);
+  await c.close();
+  await w.b.close();
+});

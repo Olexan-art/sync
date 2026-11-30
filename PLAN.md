@@ -352,6 +352,8 @@ proves itself from the device invited; `with` as whom a replica serves; `syncFol
 examples 08 (a NAS in `receive`), 09 (publishing in `send` to two servers), 10 (a guest with `until`); every guard of
 the invitations checked to fail its test when removed.
 
+0.5.1 added `stateDir`: the state outside the folder (an app's data folder), the folder checked by path and identity.
+
 Left: the principal stays the replica key (section 4); offers wait in memory (a restarted owner offers again to the
 members `with` names); `until` for writing is enforced when an owner calls `expireGrants` (no timer yet); the status,
 `explain` and CLI of sections 14-15 (0.7).

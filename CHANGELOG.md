@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.1 - 2026-11-30
+
+- **`stateDir`**: a replica's own state (key, record log, index, journal, lock, marker) can live outside the synced
+  folder - an app's data folder, another disk (`FolderOptions.stateDir`, also in `syncFolder` and `accept`). The
+  trash and the files being received stay in the folder, so a rename never crosses disks.
+- With the state elsewhere the marker is no longer on the folder's disk, so the folder is checked by its real path,
+  device and inode, on opening and before every pass: a folder that is gone, or another folder at its path (an
+  unmounted disk's empty mount point, a restore), pauses with `root_changed` instead of looking like every file was
+  deleted. `confirmRoot: true` takes a moved folder at its new path (the same replica) or a replaced one (a copy, with a
+  new replica identity).
+- A state folder inside the synced folder is sync's own path there: never scanned, never announced, never written from
+  a record. The case-sensitivity probe runs on the folder's own disk.
+- Nothing changes without `stateDir`: the format, the wire and the default layout are as in 0.5.0.
+
 ## 0.5.0 - 2026-11-30
 
 Modes, invitations and one call for a folder on a mesh (PLAN.md 4, 15). Additions only: the format, the records and the

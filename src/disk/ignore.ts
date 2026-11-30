@@ -34,6 +34,9 @@ function globToRe(glob: string, anchored: boolean): RegExp {
 
 export class Ignore {
   private rules: Rule[] = [];
+  /** Paths (posix, relative to the root) that are sync's own here besides the reserved names: the state folder when
+   * `stateDir` lies inside the synced folder. Matched case-insensitively, like the reserved names. */
+  own: string[] = [];
   constructor(...sources: string[]) {
     for (const p of BUILT_IN) this.add(p);
     for (const text of sources) for (const line of text.split(/\r?\n/)) this.add(line);
@@ -52,7 +55,7 @@ export class Ignore {
   }
   /** Whether `path` (or a folder above it) is ignored. */
   ignored(path: string, isDir: boolean): boolean {
-    if (reserved(path)) return true; // sync's own files: no rule (not even a "!" in a synced .hromada-ignore) takes them back
+    if (reserved(path) || ownPath(path, this.own)) return true; // sync's own files: no rule (not even a "!" in a synced .hromada-ignore) takes them back
     const segs = path.split("/");
     for (let i = 1; i < segs.length; i++) if (this.match(segs.slice(0, i).join("/"), true)) return true;
     return this.match(path, isDir);
@@ -62,4 +65,10 @@ export class Ignore {
     for (const r of this.rules) if ((!r.dirOnly || isDir) && r.re.test(path)) hit = !r.negate;
     return hit;
   }
+}
+
+/** Whether `path` is one of `own` or inside one (case-insensitive). */
+export function ownPath(path: string, own: readonly string[]): boolean {
+  const p = path.toLowerCase();
+  return own.some((o) => p === o || p.startsWith(o + "/"));
 }

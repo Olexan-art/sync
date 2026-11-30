@@ -3,7 +3,7 @@
 // a file edited at the wrong moment never costs a version. Blocks come from the folder, the trash, or `fetch` (the
 // transport, stage 0.4).
 import { createHash } from "node:crypto";
-import { dirname, join, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
 import { cdcCut } from "@hromada/recpack/archive";
 import { fromHex, hex } from "../enc.js";
@@ -13,7 +13,7 @@ import { Replica, SyncError } from "../replica.js";
 import type { Entry } from "../state.js";
 import { merge } from "../vector.js";
 import { nodeFs, type DiskFs } from "./fs.js";
-import { Ignore } from "./ignore.js";
+import { Ignore, ownPath } from "./ignore.js";
 import { appendLog, encodeItem, readLog, type LogItem } from "./log.js";
 import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents, reserved } from "./paths.js";
 
@@ -46,6 +46,16 @@ export interface FolderOptions {
   meshId: Uint8Array;
   /** This replica's mode (default `both`); can be changed with `setMode`. */
   mode?: FolderMode;
+  /** Where sync keeps this replica's own state (key, record log, index, journal, lock, marker): by default
+   * `<root>/.hromada`. Elsewhere - another disk, an app's data folder - the folder holds no state files of sync; the
+   * trash and the files being received stay in the folder (a rename never crosses disks). Since the marker is then not
+   * on the folder's disk, the folder is checked by its path and identity instead: a folder that is gone, or another one
+   * at its path (an unmounted disk's empty mount point), pauses with `root_changed`, never looks like every file was
+   * deleted. A state folder inside the synced folder is never synced and never written from a record. */
+  stateDir?: string;
+  /** With `stateDir`: the folder at the path really was replaced (restored, recreated) - take it as a copy, with a new
+   * replica identity, instead of pausing. */
+  confirmRoot?: boolean;
   /** Gets a chunk from elsewhere (the transport) when neither the folder nor the trash has it. */
   fetch?: (sha256: Uint8Array) => Promise<Uint8Array | undefined>;
   fs?: DiskFs;
@@ -70,6 +80,8 @@ export interface Marker {
   meshId: string;
   owner: string;
   root: { dev: number; ino: number };
+  /** With `stateDir` outside the default: the synced folder's real path. */
+  rootPath?: string;
 }
 interface TrashItem {
   trash: string;
@@ -87,7 +99,8 @@ interface JournalBegin {
   sha256?: string;
 }
 
-const STATE = (root: string, f: string) => join(root, STATE_DIR, f);
+const stateOf = (root: string, o: { stateDir?: string }) => (o.stateDir ? resolve(o.stateDir) : join(root, STATE_DIR));
+const STATE = (dir: string, f: string) => join(dir, f);
 const sha = (b: Uint8Array) => createHash("sha256").update(b).digest();
 const toHexRefs = (v: readonly Ref[]): HexRef[] => v.map((r) => [hex(r.replicaId), hex(r.epoch), r.counter]);
 const fromHexRefs = (v: readonly HexRef[]): Ref[] => v.map(([a, b, c]) => ({ replicaId: fromHex(a), epoch: fromHex(b), counter: c }));
@@ -119,6 +132,22 @@ export class SyncFolder {
     readonly copied: boolean,
   ) {
     this.replica = replica;
+    this.stateDir = stateOf(root, o);
+    const rel = relative(resolve(root), this.stateDir);
+    // a state folder inside the synced folder is sync's own path there: never scanned, never written from a record
+    if (o.stateDir && rel && !rel.startsWith("..") && !isAbsolute(rel)) this.ownRel = [rel.split(sep).join("/").toLowerCase()];
+  }
+  /** Where this replica's state lives (`<root>/.hromada` unless `stateDir` says otherwise). */
+  readonly stateDir: string;
+  private ownRel: string[] = [];
+  /** Sync's own paths here: the reserved names, and the state folder when it lies inside the folder. */
+  private own(p: string): boolean {
+    return reserved(p) || ownPath(p, this.ownRel);
+  }
+  private async loadIgnore(): Promise<Ignore> {
+    const ig = new Ignore(await this.text(".hromada-ignore"), await this.textAt(STATE(this.stateDir, "ignore.local")));
+    ig.own = this.ownRel;
+    return ig;
   }
 
   // ---------- opening ----------
@@ -138,16 +167,17 @@ export class SyncFolder {
     const fs = o.fs ?? nodeFs;
     const st = await fs.lstat(root);
     if (!st.isDirectory()) throw new SyncError("not_a_folder", root);
+    const sd = stateOf(root, o);
     try {
-      await fs.lstat(STATE(root, "folder.json"));
-      throw new SyncError("already_synced", root);
+      await fs.lstat(STATE(sd, "folder.json"));
+      throw new SyncError("already_synced", o.stateDir ? `${sd} holds a synced folder's state already` : root);
     } catch (e) {
       if (e instanceof SyncError) throw e;
     }
-    await fs.mkdir(join(root, STATE_DIR));
-    const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino } };
-    await fs.writeDurable(STATE(root, "key"), new TextEncoder().encode(hex(seed)));
-    await fs.writeDurable(STATE(root, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
+    await fs.mkdir(sd);
+    const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino }, ...(o.stateDir ? { rootPath: await fs.realpath(root) } : {}) };
+    await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
+    await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     return SyncFolder.open(root, o);
   }
 
@@ -155,25 +185,34 @@ export class SyncFolder {
    * every file was deleted. */
   static async open(root: string, o: FolderOptions): Promise<SyncFolder> {
     const fs = o.fs ?? nodeFs;
+    const sd = stateOf(root, o);
     let marker: Marker;
     try {
-      marker = JSON.parse(new TextDecoder().decode(await fs.readFile(STATE(root, "folder.json"))));
+      marker = JSON.parse(new TextDecoder().decode(await fs.readFile(STATE(sd, "folder.json"))));
     } catch {
-      throw new SyncError("no_marker", `${root} is not a synced folder, or its disk is not there`);
+      throw new SyncError("no_marker", `${o.stateDir ? sd : root} is not a synced folder's state, or its disk is not there`);
     }
     if (marker.meshId !== hex(o.meshId)) throw new SyncError("wrong_mesh", "the folder belongs to another mesh");
-    await lock(fs, root);
+    const external = !!o.stateDir;
+    // the state is not on the folder's disk: the folder is checked by its path and identity (an unmounted disk's empty
+    // mount point is another folder at the same path - it must pause, not look like every file was deleted)
+    const st = external ? await rootCheck(fs, root, marker, o.confirmRoot) : await fs.lstat(root);
+    await lock(fs, sd);
     // copied elsewhere (another disk, a USB stick, a backup put back): a new replica identity, so the copy and the
     // original never run as one replica (PLAN.md 5)
-    const st = await fs.lstat(root);
-    let seed = fromHex(new TextDecoder().decode(await fs.readFile(STATE(root, "key"))).trim());
+    let seed = fromHex(new TextDecoder().decode(await fs.readFile(STATE(sd, "key"))).trim());
     let copied = false;
     if (marker.root.ino && st.ino && (marker.root.ino !== st.ino || marker.root.dev !== st.dev)) {
       seed = replicaKey().seed;
       copied = true;
       marker.root = { dev: st.dev, ino: st.ino };
-      await fs.writeDurable(STATE(root, "key"), new TextEncoder().encode(hex(seed)));
-      await fs.writeDurable(STATE(root, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
+      await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
+      await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
+    }
+    // confirmed at a new path (the folder was moved): the marker follows it
+    if (external && o.confirmRoot && marker.rootPath !== (await fs.realpath(root))) {
+      marker.rootPath = await fs.realpath(root);
+      await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     }
     const replica = new Replica({ meshId: o.meshId, folderId: fromHex(marker.folderId), owner: marker.owner, key: replicaKey(seed), ...(o.random ? { random: o.random } : {}) });
     const f = new SyncFolder(root, o, fs, marker, replica, copied);
@@ -182,7 +221,7 @@ export class SyncFolder {
   }
 
   private async load() {
-    const { items } = await readLog(this.fs, STATE(this.root, "records.log"));
+    const { items } = await readLog(this.fs, STATE(this.stateDir, "records.log"));
     const recs = items.filter((x): x is Extract<LogItem, { kind: "record" }> => x.kind === "record");
     const stubs = items.filter((x): x is Extract<LogItem, { kind: "stub" }> => x.kind === "stub").map((x) => x.stub);
     this.replica.receiveRecords(recs);
@@ -197,21 +236,23 @@ export class SyncFolder {
 
   private async readJson<T>(name: string, fallback: T): Promise<T> {
     try {
-      return JSON.parse(new TextDecoder().decode(await this.fs.readFile(STATE(this.root, name))));
+      return JSON.parse(new TextDecoder().decode(await this.fs.readFile(STATE(this.stateDir, name))));
     } catch {
       return fallback;
     }
   }
   private writeJson(name: string, v: unknown) {
-    return this.fs.writeDurable(STATE(this.root, name), new TextEncoder().encode(JSON.stringify(v)));
+    return this.fs.writeDurable(STATE(this.stateDir, name), new TextEncoder().encode(JSON.stringify(v)));
   }
 
   private async probeCase(): Promise<boolean> {
-    const probe = STATE(this.root, "CaseProbe");
+    // on the folder's own disk (the state may live on another): a name sync keeps for itself, gone at once
+    const at = (n: string) => (this.o.stateDir ? join(this.root, n + PART_SUFFIX) : STATE(this.stateDir, n));
+    const probe = at("CaseProbe");
     await this.fs.writeDurable(probe, new Uint8Array());
     let insensitive = false;
     try {
-      await this.fs.lstat(STATE(this.root, "caseprobe"));
+      await this.fs.lstat(at("caseprobe"));
       insensitive = true;
     } catch {
       insensitive = false;
@@ -223,7 +264,7 @@ export class SyncFolder {
   async close(): Promise<void> {
     await this.exclusive(async () => {
       await this.persistNow();
-      await this.fs.rm(STATE(this.root, "lock"));
+      await this.fs.rm(STATE(this.stateDir, "lock"));
     });
   }
 
@@ -270,7 +311,7 @@ export class SyncFolder {
         this.written.add(k);
       }
     }
-    await appendLog(this.fs, STATE(this.root, "records.log"), items);
+    await appendLog(this.fs, STATE(this.stateDir, "records.log"), items);
   }
 
   /** Rewrites the record log as a snapshot: the records that still count and stubs for the rest (PLAN.md 6). The new
@@ -281,7 +322,7 @@ export class SyncFolder {
 
   private async compactNow(): Promise<{ before: number; after: number }> {
     await this.persistNow();
-    const file = STATE(this.root, "records.log");
+    const file = STATE(this.stateDir, "records.log");
     const before = (await this.fs.readFile(file).catch(() => new Uint8Array())).length;
     const snap = this.replica.snapshot();
     const items: LogItem[] = [...snap.records.map((r) => ({ kind: "record" as const, ...r })), ...snap.stubs.map((stub) => ({ kind: "stub" as const, stub }))];
@@ -309,7 +350,7 @@ export class SyncFolder {
     return this.exclusive(async () => {
       if (!this.replica.canWrite()) throw new SyncError("not_allowed", "this replica may not write to the folder");
       const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
-      this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+      this.ignore = await this.loadIgnore();
       const disk = await this.scan(report, true);
       const view = this.replica.view();
       const out: string[] = [];
@@ -317,7 +358,7 @@ export class SyncFolder {
         this.replica.resolveConflicts(new Set([p]));
         return merge(...[...this.replica.state().accepted].filter((h) => h.rec.path === p).map((h) => h.rec.vector ?? []));
       };
-      const paths = [...new Set([...disk.keys(), ...view.keys()])].filter((p) => !reserved(p) && !this.ignore.ignored(p, (disk.get(p) ?? view.get(p))?.type === "dir"));
+      const paths = [...new Set([...disk.keys(), ...view.keys()])].filter((p) => !this.own(p) && !this.ignore.ignored(p, (disk.get(p) ?? view.get(p))?.type === "dir"));
       for (const p of paths.filter((x) => disk.has(x)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))) {
         const d = disk.get(p)!;
         if (keyOf(view.get(p)) === keyOf(d)) continue;
@@ -341,7 +382,7 @@ export class SyncFolder {
   revert(): Promise<string[]> {
     return this.exclusive(async () => {
       const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
-      this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+      this.ignore = await this.loadIgnore();
       const disk = await this.scan(report, true);
       const paths = [...new Set([...disk.keys(), ...this.index.keys()])].filter((p) => keyOf(disk.get(p)) !== keyOf(this.index.get(p)));
       const out: string[] = [];
@@ -404,12 +445,14 @@ export class SyncFolder {
 
   private async syncNow(o: { full?: boolean }): Promise<SyncReport> {
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
-    try {
-      await this.fs.lstat(STATE(this.root, "folder.json"));
-    } catch {
-      throw new SyncError("no_marker", "the folder's marker is gone (disk not there?): paused");
-    }
-    this.ignore = new Ignore(await this.text(".hromada-ignore"), await this.text(join(STATE_DIR, "ignore.local")));
+    if (this.o.stateDir) await rootCheck(this.fs, this.root, this.marker, false);
+    else
+      try {
+        await this.fs.lstat(STATE(this.stateDir, "folder.json"));
+      } catch {
+        throw new SyncError("no_marker", "the folder's marker is gone (disk not there?): paused");
+      }
+    this.ignore = await this.loadIgnore();
     const disk = await this.scan(report, o.full);
     await this.record(disk, report);
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
@@ -423,9 +466,12 @@ export class SyncFolder {
     return report;
   }
 
-  private async text(rel: string): Promise<string> {
+  private text(rel: string): Promise<string> {
+    return this.textAt(join(this.root, rel));
+  }
+  private async textAt(abs: string): Promise<string> {
     try {
-      return new TextDecoder().decode(await this.fs.readFile(join(this.root, rel)));
+      return new TextDecoder().decode(await this.fs.readFile(abs));
     } catch {
       return "";
     }
@@ -609,7 +655,7 @@ export class SyncFolder {
       const i = this.index.get(p);
       const d = disk.get(p);
       // 1: sync's own paths are never written from a record, and what is ignored here is left alone
-      if (reserved(p)) {
+      if (this.own(p)) {
         if (v) report.skipped.push({ path: p, reason: "a name sync keeps for itself (refused)" });
         continue;
       }
@@ -676,7 +722,7 @@ export class SyncFolder {
     const real = await this.fs.realpath(dir);
     if (real !== this.rootReal && !real.startsWith(this.rootReal + sep)) throw Object.assign(new Error(`${dir} leads outside the folder`), { code: "escapes_folder" });
     // nor into sync's own folders by another name: realpath gives the long name of a Windows 8.3 alias (HROMAD~1)
-    if (real !== this.rootReal && reserved(relative(this.rootReal, real).split(sep).join("/"))) throw Object.assign(new Error(`${dir} is one of sync's own folders`), { code: "reserved" });
+    if (real !== this.rootReal && this.own(relative(this.rootReal, real).split(sep).join("/"))) throw Object.assign(new Error(`${dir} is one of sync's own folders`), { code: "reserved" });
   }
 
   private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {
@@ -880,17 +926,17 @@ export class SyncFolder {
   // ---------- the journal (PLAN.md 8.3) ----------
 
   private async journal(e: JournalBegin) {
-    await this.fs.appendDurable(STATE(this.root, "journal"), new TextEncoder().encode(`${JSON.stringify({ ...e, state: "begin" })}\n`));
+    await this.fs.appendDurable(STATE(this.stateDir, "journal"), new TextEncoder().encode(`${JSON.stringify({ ...e, state: "begin" })}\n`));
   }
   private async journalDone(id: string) {
-    await this.fs.appendDurable(STATE(this.root, "journal"), new TextEncoder().encode(`${JSON.stringify({ id, state: "done" })}\n`));
+    await this.fs.appendDurable(STATE(this.stateDir, "journal"), new TextEncoder().encode(`${JSON.stringify({ id, state: "done" })}\n`));
   }
 
   /** Finishes or rolls back what a crash left half done: never a missing file. */
   private async recover() {
     let text = "";
     try {
-      text = new TextDecoder().decode(await this.fs.readFile(STATE(this.root, "journal")));
+      text = new TextDecoder().decode(await this.fs.readFile(STATE(this.stateDir, "journal")));
     } catch {
       return;
     }
@@ -927,7 +973,7 @@ export class SyncFolder {
       }
       if (e.part) await this.fs.rm(join(this.root, e.part));
     }
-    await this.fs.writeDurable(STATE(this.root, "journal"), new Uint8Array());
+    await this.fs.writeDurable(STATE(this.stateDir, "journal"), new Uint8Array());
   }
 
   // ---------- trash retention (PLAN.md 12) ----------
@@ -958,9 +1004,26 @@ export class SyncFolder {
 
 const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
 
+/** With the state outside the folder: the folder must be there, at the same real path, and the same folder (device
+ * and inode). Anything else pauses with `root_changed` - unless `confirm`, which takes it as a copy. On a file system
+ * with no inode numbers (FAT) an empty folder where the index knew files is caught by the mass-delete stop. */
+async function rootCheck(fs: DiskFs, root: string, marker: Marker, confirm?: boolean) {
+  let st: Awaited<ReturnType<DiskFs["lstat"]>>;
+  try {
+    st = await fs.lstat(root);
+  } catch {
+    throw new SyncError("root_changed", `${root} is not there (disk not mounted?): paused`);
+  }
+  if (!st.isDirectory()) throw new SyncError("root_changed", `${root} is not a folder: paused`);
+  if (marker.rootPath && !confirm && (await fs.realpath(root)) !== marker.rootPath) throw new SyncError("root_changed", `${root} is ${await fs.realpath(root)} now, the state is of ${marker.rootPath}: paused`);
+  const other = marker.root.ino && st.ino && (marker.root.ino !== st.ino || marker.root.dev !== st.dev);
+  if (other && !confirm) throw new SyncError("root_changed", `${root} is another folder than the one synced (an unmounted disk's mount point, a restore?): paused; open it with confirmRoot if it really was replaced`);
+  return st;
+}
+
 /** One process per folder: a lock file with the holder's pid; a stale one (its process is gone) is taken over. */
-async function lock(fs: DiskFs, root: string) {
-  const file = STATE(root, "lock");
+async function lock(fs: DiskFs, stateDir: string) {
+  const file = STATE(stateDir, "lock");
   for (let i = 0; i < 2; i++) {
     if (await fs.createExclusive(file, new TextEncoder().encode(String(process.pid)))) return;
     let pid = 0;

@@ -508,9 +508,9 @@ export function onOffer(mesh: MeshLike, fn: (offer: Offer) => void): () => void 
 
 /** Accepts an invitation: makes `path` (an existing, empty or not, folder that is not synced yet) a replica of the
  * folder offered and links it. The owner grants the rights offered when this replica first says hello. */
-export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { path: string; mode?: FolderMode }): Promise<SyncLink> {
-  const { path, mode, ...link } = o;
-  const folder = await SyncFolder.join(path, { meshId: new TextEncoder().encode(mesh.id), folderId: fromHex(offer.folder), owner: offer.owner, mode: mode ?? offer.mode });
+export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { path: string; mode?: FolderMode; stateDir?: string }): Promise<SyncLink> {
+  const { path, mode, stateDir, ...link } = o;
+  const folder = await SyncFolder.join(path, { meshId: new TextEncoder().encode(mesh.id), folderId: fromHex(offer.folder), owner: offer.owner, mode: mode ?? offer.mode, ...(stateDir ? { stateDir } : {}) });
   try {
     return new SyncLink(folder, mesh, link);
   } catch (e) {
@@ -522,9 +522,9 @@ export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { pa
 /** One call for a folder on a mesh (PLAN.md 15): opens the synced folder at `path`, or makes it a new folder whose owner
  * is this replica, and links it. With `id` (the folder id, hex) it only opens: a missing marker is an error, never a
  * new folder (an unmounted disk must not become an empty folder). */
-export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string; id?: string; mode?: FolderMode }): Promise<SyncLink> {
-  const { path, id, mode, ...link } = o;
-  const fo = { meshId: new TextEncoder().encode(mesh.id), ...(mode ? { mode } : {}) };
+export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string; id?: string; mode?: FolderMode; stateDir?: string; confirmRoot?: boolean }): Promise<SyncLink> {
+  const { path, id, mode, stateDir, confirmRoot, ...link } = o;
+  const fo = { meshId: new TextEncoder().encode(mesh.id), ...(mode ? { mode } : {}), ...(stateDir ? { stateDir } : {}), ...(confirmRoot ? { confirmRoot } : {}) };
   let folder: SyncFolder;
   try {
     folder = await SyncFolder.open(path, fo);
