@@ -7,7 +7,8 @@ export { bump, compare, merge, actorKey, refKey, type Order } from "./vector.js"
 export { computePolicy, computeState, compareHeads, contentKey, COPY_NAME_BYTES, copyPath, exactKey, viewDigest, type Conflict, type Content, type Entry, type Folder, type Head, type Held, type Policy, type State } from "./state.js";
 export { MAX_AHEAD, Replica, SyncError, type NewContent, type ReplicaEvent, type ReplicaOptions, type Snapshot, type Stored } from "./replica.js";
 export { checkInvariants } from "./invariants.js";
-export { CHUNKING, SyncFolder, normalizePath, type FolderMode, type DiskEntry, type FolderOptions, type SyncReport } from "./disk/folder.js";
+export { CHUNKING, SyncFolder, normalizePath, type ApplyPlan, type FolderMode, type DiskEntry, type FolderOptions, type SyncReport } from "./disk/folder.js";
+export { cleanLimits, verifyLimits, type FolderLimits, type SignedLimits } from "./disk/limits.js";
 export { nodeFs, type DiskFs } from "./disk/fs.js";
 export { Ignore } from "./disk/ignore.js";
 export { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate } from "./disk/paths.js";

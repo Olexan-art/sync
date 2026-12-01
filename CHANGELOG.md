@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased (0.6.4)
+
+What an app with folders shared between people needs. Additions only: the format, the engine and the wire do not change.
+
+- **`link.canWrite(dev)` and `link.canRead(dev)`**: may this member device write to (read) the folder now - its
+  replica's rights, not revoked, no `until` passed; false for a device whose replica has not said hello yet. For what
+  goes around sync (two editors joined live): an app checks every change it takes from a member.
+  `link.replicaOf(dev)`, `replica.mayWrite(principal)`.
+- **Limits the owner sets: `folder.setLimits({ maxFileBytes })`** (also `syncFolder({ limits })` for a new folder),
+  signed with the genesis owner's replica key, kept in the folder's marker and carried by each invitation
+  (`pvm-sync-offer` gets `limits`; joining checks the signature against the owner). A file larger than
+  `maxFileBytes` is not recorded by a writer (`skipped`: "larger than this folder allows... kept here only") and is
+  neither fetched nor written by a receiver - a member cannot fill the others' disks. Replicas before 0.6.4 do not know
+  the limits: an app that relies on them lets only replicas from 0.6.4 on into such a folder. Set them before inviting.
+- **`beforeApply(plan)`** (`FolderOptions`, also `syncFolder` and `accept`): asked before the network's changes are
+  written here, with what the pass would do - files deleted (and their paths), files written and their bytes. False
+  leaves them all unwritten this pass (`skipped`: "paused..."), asked again on the next one: a receiving app's own
+  guard against a mass deletion from another device, or its quota.
+
 ## 0.6.3 - 2026-12-01
 
 - **What was recorded while two replicas were apart goes at once when they meet again**: a link that meets a member

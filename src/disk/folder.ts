@@ -16,6 +16,7 @@ import { nodeFs, type DiskFs } from "./fs.js";
 import { Ignore, ownPath } from "./ignore.js";
 import { appendLog, encodeItem, readLog, type LogItem } from "./log.js";
 import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents, reserved } from "./paths.js";
+import { signLimits, verifyLimits, type FolderLimits, type SignedLimits } from "./limits.js";
 
 /** Chunk sizes: 16 / 64 / 256 KiB around content-defined cuts (recpack's FastCDC), as hromada's drop. */
 export const CHUNKING = { min: 16 * 1024, avg: 64 * 1024, max: 256 * 1024 };
@@ -74,7 +75,25 @@ export interface FolderOptions {
   mass?: { ratio: number; min: number };
   /** Go on with a mass change anyway (the person confirmed it). */
   confirmMass?: boolean;
+  /** 0.6.4, joining: the limits the folder's owner signed (from the invitation); checked against the owner, then kept. */
+  limits?: SignedLimits;
+  /**
+   * 0.6.4: asked before the network's changes are written here, with what a pass would do: false (or a promise of
+   * false) leaves them all unwritten this pass (`skipped` says "paused"), to be asked again on the next one. For a
+   * receiving app's own guard: a mass deletion from another device, more than its quota.
+   */
+  beforeApply?: (plan: ApplyPlan) => boolean | Promise<boolean>;
   random?: (n: number) => Uint8Array;
+}
+
+/** 0.6.4: what writing the network's changes here would do (FolderOptions.beforeApply). */
+export interface ApplyPlan {
+  /** Files that would be moved to the sync trash (deleted, or replaced by a folder), and their paths. */
+  deletes: number;
+  deleted: string[];
+  /** Files that would be written (new or replaced), and their bytes. */
+  writes: number;
+  bytes: number;
 }
 
 export interface SyncReport {
@@ -92,6 +111,8 @@ export interface Marker {
   root: { dev: number; ino: number };
   /** With `stateDir` outside the default: the synced folder's real path. */
   rootPath?: string;
+  /** 0.6.4: the limits the genesis owner signed for the folder. */
+  limits?: SignedLimits;
 }
 interface TrashItem {
   trash: string;
@@ -186,7 +207,9 @@ export class SyncFolder {
     if (o.stateDir && resolve(sd) === resolve(root)) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself");
     await fs.mkdir(sd);
     if (o.stateDir && (await fs.realpath(sd)) === (await fs.realpath(root))) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself (by another name)");
-    const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino }, ...(o.stateDir ? { rootPath: await fs.realpath(root) } : {}) };
+    if (o.limits !== undefined && !verifyLimits(folderId, owner, o.limits)) throw new SyncError("bad_limits", "the folder's limits are not signed by its owner");
+    const limits = o.limits ? { ...(o.limits.maxFileBytes !== undefined ? { maxFileBytes: o.limits.maxFileBytes } : {}), sig: o.limits.sig } : undefined;
+    const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino }, ...(o.stateDir ? { rootPath: await fs.realpath(root) } : {}), ...(limits ? { limits } : {}) };
     await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
     await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     return SyncFolder.open(root, o);
@@ -373,6 +396,34 @@ export class SyncFolder {
     await this.fs.writeDurable(file, bytes);
     this.written = new Set([...snap.records.map((r) => key32(sha(r.bytes))), ...snap.stubs.map((s) => "s" + key32(s.leaf))]);
     return { before, after: bytes.length };
+  }
+
+  // ---------- limits (0.6.4) ----------
+
+  /** The limits in force here: the owner's, when their signature holds (a marker edited by hand counts for nothing). */
+  get limits(): FolderLimits {
+    const l = this.marker.limits;
+    if (!l || !verifyLimits(fromHex(this.marker.folderId), this.marker.owner, l)) return {};
+    return l.maxFileBytes !== undefined ? { maxFileBytes: l.maxFileBytes } : {};
+  }
+  /** The owner's signed limits, as an invitation carries them. */
+  get signedLimits(): SignedLimits | undefined {
+    const l = this.marker.limits;
+    return l && verifyLimits(fromHex(this.marker.folderId), this.marker.owner, l) ? l : undefined;
+  }
+  /** The genesis owner only: sets the folder's limits (signed, kept in the marker, passed on with each invitation).
+   * Set them before inviting: a replica that joined earlier keeps what it was given. */
+  async setLimits(l: FolderLimits): Promise<SignedLimits> {
+    if (this.replica.principal !== this.marker.owner) throw new SyncError("not_owner", "only the folder's first owner sets its limits");
+    const signed = signLimits(fromHex(this.marker.folderId), l, this.replica.identity.key.priv);
+    const next: Marker = { ...this.marker, limits: signed };
+    await this.fs.writeDurable(STATE(this.stateDir, "folder.json"), new TextEncoder().encode(JSON.stringify(next)));
+    (this as { marker: Marker }).marker = next;
+    return signed;
+  }
+  private tooBig(e: { type?: string; size?: number } | undefined): boolean {
+    const max = this.limits.maxFileBytes;
+    return max !== undefined && e?.type === "file" && (e.size ?? 0) > max;
   }
 
   // ---------- modes (PLAN.md 4) ----------
@@ -771,6 +822,11 @@ export class SyncFolder {
     // 0.6.2: a held path's change waits, unrecorded, until it is released
     const changed = this.o.hold ? differs.filter((p) => !this.o.hold!(p)) : differs;
     if (changed.length < differs.length) for (const p of differs) if (!changed.includes(p)) report.skipped.push({ path: p, reason: "held (recorded when released)" });
+    // 0.6.4: a file over the owner's limit stays on this disk only
+    for (let k = changed.length - 1; k >= 0; k--) {
+      const p = changed[k]!;
+      if (this.tooBig(disk.get(p))) { changed.splice(k, 1); report.skipped.push({ path: p, reason: `larger than this folder allows (${this.limits.maxFileBytes} bytes): kept here only` }); }
+    }
     // stat-only changes (a touch, a move of the same bytes in place): keep the fresh stat
     for (const p of paths) {
       const d = disk.get(p);
@@ -883,6 +939,22 @@ export class SyncFolder {
     const downs = paths.filter((p) => !view.has(p)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1));
     // 0.6: new files (nothing at their path) are written up to 8 at a time - each has its own .part, none touches the
     // journal or the trash, so their fsyncs overlap; replaces and deletes stay one by one
+    // 0.6.4: the app may pause the whole pass (its own guard against a mass deletion, its quota)
+    if (this.o.beforeApply && paths.length) {
+      const plan: ApplyPlan = { deletes: 0, deleted: [], writes: 0, bytes: 0 };
+      for (const p of paths) {
+        const v = view.get(p), i = this.index.get(p);
+        if (this.own(p) || this.o.hold?.(p) || this.tooBig(v)) continue;
+        if (i?.type === "file" && v?.type !== "file") { plan.deletes++; plan.deleted.push(p); }
+        if (v?.type === "file" && keyOf(v) !== keyOf(i)) { plan.writes++; plan.bytes += v.size; }
+      }
+      let go = true;
+      try { go = (await this.o.beforeApply(plan)) !== false; } catch { go = false; }
+      if (!go) {
+        report.skipped.push({ path: "", reason: `paused: ${plan.deletes} deletions and ${plan.writes} files (${plan.bytes} bytes) from the network wait` });
+        return;
+      }
+    }
     const writing = new Set<Promise<void>>();
     const fail = (p: string) => (e: unknown) => void report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
     for (const p of [...downs, ...ups]) {
@@ -898,6 +970,11 @@ export class SyncFolder {
       // 0.6.2: nothing is written to a held path; the network's version waits for its release
       if (this.o.hold?.(p)) {
         if (v && keyOf(v) !== keyOf(i)) report.skipped.push({ path: p, reason: "held (applied when released)" });
+        continue;
+      }
+      // 0.6.4: a file over the owner's limit is not fetched nor written here (what this disk holds stays)
+      if (this.tooBig(v)) {
+        if (keyOf(v) !== keyOf(i)) report.skipped.push({ path: p, reason: `larger than this folder allows (${this.limits.maxFileBytes} bytes)` });
         continue;
       }
       if (keyOf(d) !== keyOf(i)) {

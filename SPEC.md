@@ -281,10 +281,14 @@ SHA-256, under the same rule as the index. The receiver checks the hash before i
 Ignored from a device that may not read. A replica that pulls something new applies it and pokes its other peers, so a
 change travels on to members its author never meets; it ends, since a pull that brings nothing pokes no one.
 
-**Offer** (`pvm-sync-offer`, `{folder, owner, mode, rights, until?, label?}` -> `{}` | `{already: true}` |
+**Offer** (`pvm-sync-offer`, `{folder, owner, mode, rights, until?, label?, limits?}` -> `{}` | `{already: true}` |
 `{refused}`; 0.5). An owner invites a device: `folder` and `owner` are what the device needs to join (32 and 64 hex),
 `mode` the mode offered (`both`, `send`, `receive`), `rights` the bits it brings (`receive`: read; `both` and
-`send`: read and write), `until` when they end (ms since 1970), `label` a name to show (200 characters at most). An
+`send`: read and write), `until` when they end (ms since 1970), `label` a name to show (200 characters at most);
+0.6.4: `limits` `{maxFileBytes?, sig}` - the genesis owner's ed25519 signature (128 hex) over
+`"hromada-sync/1 limits\0" || folderId || JSON {"maxFileBytes": n or 0}`; an offer whose limits do not verify against
+`owner` is refused (`bad_request`), and joining checks them again. They apply on disk (a larger file is neither
+recorded nor fetched), not in the engine. An
 offer writes nothing: the receiving program is told and joins only if it accepts; a device that listens to no offers
 answers `{refused: "no_listener"}` (an answer, not an error, so the owner can tell), and one that already runs a replica
 of the folder answers `{already: true}` (the owner then says hello to it at once). The owner keeps the offer for a week,

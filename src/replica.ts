@@ -185,6 +185,17 @@ export class Replica {
     return !heads.some((x) => x.rec.until && x.rec.until <= now);
   }
 
+  /** 0.6.4: may `principal` write to the folder at `now`? Owners (not demoted) always; others while they are writers,
+   * not revoked, and none of their current acls has an `until` that has passed. */
+  mayWrite(principal: string, now = Date.now()): boolean {
+    const p = this.state().policy;
+    if (p.owners.has(principal)) return true;
+    if (!p.writers.has(principal) || p.revoked.has(principal) || p.demoted.has(principal)) return false;
+    const hs = [...this.state().accepted].filter((h) => h.rec.kind === "acl" && hex(h.rec.subject!) === principal);
+    const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
+    return !heads.some((x) => x.rec.until && x.rec.until <= now);
+  }
+
   /** How far this replica holds every actor it knows without a gap: what to ask a peer for after (the cursor). */
   coverage(): Record<string, number> {
     const counters = new Map<string, Set<number>>();
