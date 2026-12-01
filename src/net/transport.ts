@@ -237,7 +237,12 @@ export class SyncLink {
         const ok = await this.seq(async () => {
           const n = await this.pullFrom(d).catch(() => -1);
           if (n > 0) await this.afterPull(d, n);
-          return n >= 0 && this.bound.has(d);
+          const met = n >= 0 && this.bound.has(d);
+          // 0.6.3: and it takes what this replica has: what was recorded here while the two were apart (a laptop that
+          // changed network) went to no one - and the other side may never have seen this one leave (its connection was
+          // replaced, not lost), so it would not ask before its next full pass
+          if (met) await this.mesh.call(d, "pvm-sync-poke", { folder: this.folderHex }, { timeoutMs: this.o.timeoutMs ?? 30_000 }).catch(() => {});
+          return met;
         });
         // no replica of the folder there yet (its link not started), or the pull failed: not met, try again
         if (!ok) {

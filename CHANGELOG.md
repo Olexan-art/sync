@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased (0.6.3)
+
+- **What was recorded while two replicas were apart goes at once when they meet again**: a link that meets a member
+  pulls from it and now also tells it to pull (`pvm-sync-poke`). Before, a laptop that changed network recorded its new
+  note while alone, met the desktop again and pulled - but the desktop, whose connection had only been replaced, never
+  asked, and the note waited for the next full pass (up to a minute).
+
 ## 0.6.2 - 2026-11-30
 
 - **`hold`** (`FolderOptions`, also in `syncFolder` and `accept`): `hold: (path) => boolean`, asked on every pass. A held
