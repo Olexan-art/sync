@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.6.3)
+## 0.6.3 - 2026-12-01
 
 - **What was recorded while two replicas were apart goes at once when they meet again**: a link that meets a member
   pulls from it and now also tells it to pull (`pvm-sync-poke`). Before, a laptop that changed network recorded its new
