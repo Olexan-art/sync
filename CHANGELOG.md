@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.6.4)
+## 0.6.4 - 2026-12-01
 
 What an app with folders shared between people needs. Additions only: the format, the engine and the wire do not change.
 
