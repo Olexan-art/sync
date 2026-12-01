@@ -140,7 +140,8 @@ const fromHexRefs = (v: readonly HexRef[]): Ref[] => v.map(([a, b, c]) => ({ rep
 const keyOf = (e: { type: "file" | "dir"; size?: number; exec?: boolean; sha256?: string | Uint8Array } | undefined): string => {
   if (!e) return "none";
   if (e.type === "dir") return "dir";
-  const s = typeof e.sha256 === "string" ? e.sha256 : hex(e.sha256!);
+  // 0.6.4: a file over the folder's limit is not hashed (it is never recorded): it differs from anything hashed
+  const s = e.sha256 === undefined ? "unhashed" : typeof e.sha256 === "string" ? e.sha256 : hex(e.sha256);
   return `file:${e.size ?? 0}:${e.exec ? 1 : 0}:${s}`;
 };
 /** What a record says of a file or folder on disk. */
@@ -402,14 +403,20 @@ export class SyncFolder {
 
   /** The limits in force here: the owner's, when their signature holds (a marker edited by hand counts for nothing). */
   get limits(): FolderLimits {
-    const l = this.marker.limits;
-    if (!l || !verifyLimits(fromHex(this.marker.folderId), this.marker.owner, l)) return {};
-    return l.maxFileBytes !== undefined ? { maxFileBytes: l.maxFileBytes } : {};
+    return this.checkedLimits().limits;
   }
   /** The owner's signed limits, as an invitation carries them. */
   get signedLimits(): SignedLimits | undefined {
-    const l = this.marker.limits;
-    return l && verifyLimits(fromHex(this.marker.folderId), this.marker.owner, l) ? l : undefined;
+    return this.checkedLimits().signed;
+  }
+  /** The marker's limits, their signature checked once (not for every file of a pass). */
+  private limitsSeen?: { limits: FolderLimits; signed?: SignedLimits };
+  private checkedLimits(): { limits: FolderLimits; signed?: SignedLimits } {
+    if (!this.limitsSeen) {
+      const l = this.marker.limits;
+      this.limitsSeen = l && verifyLimits(fromHex(this.marker.folderId), this.marker.owner, l) ? { limits: l.maxFileBytes !== undefined ? { maxFileBytes: l.maxFileBytes } : {}, signed: l } : { limits: {} };
+    }
+    return this.limitsSeen;
   }
   /** The genesis owner only: sets the folder's limits (signed, kept in the marker, passed on with each invitation).
    * Set them before inviting: a replica that joined earlier keeps what it was given. */
@@ -419,6 +426,7 @@ export class SyncFolder {
     const next: Marker = { ...this.marker, limits: signed };
     await this.fs.writeDurable(STATE(this.stateDir, "folder.json"), new TextEncoder().encode(JSON.stringify(next)));
     (this as { marker: Marker }).marker = next;
+    this.limitsSeen = undefined;
     return signed;
   }
   private tooBig(e: { type?: string; size?: number } | undefined): boolean {
@@ -457,6 +465,7 @@ export class SyncFolder {
       for (const p of paths.filter((x) => disk.has(x)).sort((a, b) => depth(a) - depth(b) || (a < b ? -1 : 1))) {
         const d = disk.get(p)!;
         if (keyOf(view.get(p)) === keyOf(d)) continue;
+        if (this.tooBig(d)) continue; // 0.6.4: over the folder's limit, kept here only
         const rec = this.replica.write(p, contentOf(d), { basis: every(p) });
         this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
       this.notePlaces(join(this.root, p), d.chunks);
@@ -687,6 +696,13 @@ export class SyncFolder {
       const prev = this.index.get(p);
       if (!full && prev && prev.type === "file" && prev.ctimeMs !== undefined && sameStat(st, prev)) {
         disk.set(p, prev);
+        return false;
+      }
+      // 0.6.4: over the folder's limit, never recorded: not read either (a light entry, so it is neither hashed on every
+      // pass nor taken for a delete)
+      const max = this.limits.maxFileBytes;
+      if (max !== undefined && st.size > max) {
+        disk.set(p, { type: "file", size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: this.isExec(st), chunks: [], vector: prev?.vector ?? [] });
         return false;
       }
       const h = await this.hash(abs);
@@ -944,12 +960,12 @@ export class SyncFolder {
       const plan: ApplyPlan = { deletes: 0, deleted: [], writes: 0, bytes: 0 };
       for (const p of paths) {
         const v = view.get(p), i = this.index.get(p);
-        if (this.own(p) || this.o.hold?.(p) || this.tooBig(v)) continue;
+        if (this.own(p) || this.o.hold?.(p) || this.tooBig(v) || this.ignore.ignored(p, (v ?? i)?.type === "dir")) continue;
         if (i?.type === "file" && v?.type !== "file") { plan.deletes++; plan.deleted.push(p); }
         if (v?.type === "file" && keyOf(v) !== keyOf(i)) { plan.writes++; plan.bytes += v.size; }
       }
       let go = true;
-      try { go = (await this.o.beforeApply(plan)) !== false; } catch { go = false; }
+      if (plan.deletes > 0 || plan.writes > 0) try { go = (await this.o.beforeApply(plan)) !== false; } catch { go = false; }
       if (!go) {
         report.skipped.push({ path: "", reason: `paused: ${plan.deletes} deletions and ${plan.writes} files (${plan.bytes} bytes) from the network wait` });
         return;

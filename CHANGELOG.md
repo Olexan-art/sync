@@ -14,10 +14,13 @@ What an app with folders shared between people needs. Additions only: the format
   `maxFileBytes` is not recorded by a writer (`skipped`: "larger than this folder allows... kept here only") and is
   neither fetched nor written by a receiver - a member cannot fill the others' disks. Replicas before 0.6.4 do not know
   the limits: an app that relies on them lets only replicas from 0.6.4 on into such a folder. Set them before inviting.
+  Such a file is not even read on a pass (no hashing of a large file every time), nor taken for a delete; `override()`
+  keeps to the limit too; the signature is checked once, not per file.
 - **`beforeApply(plan)`** (`FolderOptions`, also `syncFolder` and `accept`): asked before the network's changes are
   written here, with what the pass would do - files deleted (and their paths), files written and their bytes. False
   leaves them all unwritten this pass (`skipped`: "paused..."), asked again on the next one: a receiving app's own
-  guard against a mass deletion from another device, or its quota.
+  guard against a mass deletion from another device, or its quota. Asked only when a pass would write or delete
+  something; ignored and held paths do not count.
 
 ## 0.6.3 - 2026-12-01
 

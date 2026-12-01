@@ -146,3 +146,50 @@ test("0.6.4 beforeApply: the app sees what a pass would do and can pause it; the
   await b.sync();
   assert.ok(!existsSync(join(db, "n0.txt")), "deleted once allowed");
 });
+
+test("0.6.4 limits: a file over them is not read on any pass (nor taken for a delete), and override() keeps to them", async (t) => {
+  const d = await tmp();
+  const f = await SyncFolder.create(d, { meshId: new TextEncoder().encode("m") });
+  t.after(() => f.close());
+  await f.setLimits({ maxFileBytes: 1000 });
+  await fsp.writeFile(join(d, "big.bin"), Buffer.alloc(5000, 1));
+  await fsp.writeFile(join(d, "small.txt"), "small");
+  const hashed: string[] = [];
+  const inner = f as unknown as { hash: (abs: string) => Promise<unknown> };
+  const orig = inner.hash.bind(f);
+  inner.hash = (abs: string) => { hashed.push(abs); return orig(abs); };
+  for (let i = 0; i < 3; i++) await f.sync({ full: true });
+  assert.ok(!hashed.some((x) => x.endsWith("big.bin")), "never read");
+  assert.ok(hashed.some((x) => x.endsWith("small.txt")));
+  assert.ok(!f.replica.view().has("big.bin"), "not recorded");
+  assert.ok(existsSync(join(d, "big.bin")), "and not deleted");
+  const out = await f.override();
+  assert.ok(!out.includes("big.bin"), "override() does not record it either");
+  assert.ok(!f.replica.view().has("big.bin"));
+});
+
+test("0.6.4 beforeApply: not asked when nothing would change; ignored paths do not count", async (t) => {
+  const meshId = new TextEncoder().encode("m");
+  const [da, db] = [await tmp(), await tmp()];
+  const plans: ApplyPlan[] = [];
+  const ref: { a?: SyncFolder } = {};
+  const a = await SyncFolder.create(da, { meshId });
+  ref.a = a;
+  await fsp.writeFile(join(db, ".hromada-ignore"), "skip/\n");
+  const b = await SyncFolder.join(db, { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner, fetch: (s) => ref.a!.localChunk(s), beforeApply: (p) => { plans.push(p); return true; } });
+  t.after(async () => { await a.close(); await b.close(); });
+  a.replica.grant(b.replica.principal, RIGHTS.read | RIGHTS.write);
+  const exchange = async () => { await a.persist(); await b.persist(); await b.receive(a.replica.records(), a.replica.stubs()); await a.receive(b.replica.records(), b.replica.stubs()); };
+  await b.sync();
+  await b.sync();
+  assert.equal(plans.length, 0, "nothing to write: not asked");
+  await fsp.mkdir(join(da, "skip"));
+  await fsp.writeFile(join(da, "skip", "x.txt"), "x".repeat(100));
+  await fsp.writeFile(join(da, "keep.txt"), "k".repeat(7));
+  await a.sync();
+  await exchange();
+  await b.sync();
+  const p = plans.at(-1)!;
+  assert.equal(p.writes, 1, "the ignored file does not count");
+  assert.equal(p.bytes, 7);
+});
