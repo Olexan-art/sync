@@ -8,6 +8,8 @@ import { createMesh, joinMesh } from "hromada/mesh";
 import { RIGHTS, SyncFolder, linkFolder } from "@hromada/sync";
 
 const tmp = (n) => mkdtempSync(join(tmpdir(), n));
+// a replaced file is moved to the trash before the new one takes its place: for a moment it is not there
+const text = (f) => { try { return readFileSync(f, "utf8"); } catch { return ""; } };
 const until = async (ok) => { for (let i = 0; i < 400 && !(await ok()); i++) await new Promise((r) => setTimeout(r, 50)); };
 
 // the mesh: a laptop creates it, the pc joins with an invite
@@ -30,7 +32,7 @@ console.log(`pc has notes.md: ${readFileSync(join(pc, "notes.md"), "utf8")}`);
 
 writeFileSync(join(pc, "notes.md"), "edited on the pc");
 await lb.syncNow();
-await until(() => readFileSync(join(laptop, "notes.md"), "utf8") === "edited on the pc");
+await until(() => text(join(laptop, "notes.md")) === "edited on the pc");
 console.log(`laptop sees the edit: ${readFileSync(join(laptop, "notes.md"), "utf8")}`);
 console.log(`peers of the laptop: ${la.peers().length}`);
 
