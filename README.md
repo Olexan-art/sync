@@ -38,7 +38,7 @@ come next
 
 ## How it was tested
 
-- 125 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 155 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -65,7 +65,7 @@ come next
 | memory | ~4.2 KB per file (~420 MB for 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 125 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 155 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
@@ -112,4 +112,5 @@ onOffer(mesh, async (offer) => { if (offer.fromName === "laptop") await accept(m
 - [SPEC.md](SPEC.md) - format 1: canonical encoding, records, Merkle batches, stubs, and the rules every replica applies.
 - [SECURITY.md](SECURITY.md) - the threat model so far. [CHANGELOG.md](CHANGELOG.md).
 
-Node.js 22.15+, no dependencies (ed25519 and SHA-256 from `node:crypto`). Apache-2.0.
+Node.js 22.15+, one dependency, [@hromada/recpack](https://github.com/Olexan-art/recpack) (ed25519 and SHA-256 come
+from `node:crypto`). Apache-2.0.

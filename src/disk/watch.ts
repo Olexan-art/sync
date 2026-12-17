@@ -8,9 +8,13 @@
 //     something is in the batch already;
 //   - when the system cannot watch (ENOSPC: Linux's inotify watches used up, EMFILE, a disk that does not support it) -
 //     at start or later, a new subfolder can use up the last watch - it falls back to a full scan every `fallbackMs`
-//     and says why.
+//     and says why;
+//   - 0.6.5: a batch whose pass failed, and a file that could not be read just then (another program holds it), is not
+//     forgotten: it is tried again, less and less often. Only a pass the folder itself paused (a mass change, a disk not
+//     there) waits for the next event or for the person.
 import { watch as fsWatch } from "node:fs";
-import { normalizePath, type SyncFolder } from "./folder.js";
+import { normalizePath, type SyncFolder, type SyncReport } from "./folder.js";
+import { SyncError } from "../replica.js";
 
 export interface WatchOptions {
   /** Quiet time before a pass (ms, default 1000). */
@@ -53,6 +57,18 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
   let busy = false;
   let w: ReturnType<typeof fsWatch> | undefined;
   const state = { watching: false };
+  let retryMs = 0;
+
+  /** What a pass did not get through goes into the next batch; `soon`: and that batch does not wait for an event. */
+  const again = (paths: string[] | undefined, soon: boolean) => {
+    if (closed) return;
+    if (paths) for (const p of paths) pending.add(p);
+    else all = true;
+    if (!soon || timer || fallback) return; // an event's own batch, or the timed full scan, takes it along
+    retryMs = Math.min(retryMs ? retryMs * 2 : debounceMs, fallbackMs);
+    timer = setTimeout(run, retryMs);
+    timer.unref?.();
+  };
 
   const run = () => {
     timer = undefined;
@@ -64,7 +80,15 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     busy = true;
     running = running
       .then(() => onChange(paths))
-      .catch((e) => o.onError?.(e as Error))
+      .then((r) => {
+        const left = ((r as SyncReport | undefined)?.skipped ?? []).filter((s) => s.retry).map((s) => s.path);
+        if (left.length) again(left, true);
+        else retryMs = 0;
+      })
+      .catch((e) => {
+        again(paths, !(e instanceof SyncError));
+        o.onError?.(e as Error);
+      })
       .finally(() => {
         busy = false;
       });

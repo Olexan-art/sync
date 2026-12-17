@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.6.5 - unreleased
+
+Found by breaking things on purpose: each of these was reproduced first, and has a test that fails on 0.6.4. The
+format, the engine's rules and the wire do not change; a replica works with 0.6.4 ones as before.
+
+**Files that could be lost or replaced**
+
+- **A file the scan has not seen is never written over.** One made while the chunks were on their way (or before a pass
+  that does not scan, `paths: []`) was replaced by the network's version and not even kept in the trash; so was a file
+  another name also opens (Windows: `LONGFI~1.TXT`). The path is left for the next scan, which keeps both versions.
+- **Names in another Unicode form** (a zip made on macOS writes "й", "ї" or "é" as two characters): an edit reported by
+  a watcher was taken for a delete, and the others' copies went to the trash. The folder's path stays NFC; the index
+  keeps the name this disk really has, and every read, write and move uses it. Two files with one name in two forms:
+  one is synced, the other reported.
+- **A damaged or missing record log** made every file whose record was lost look deleted, and they went to the trash.
+  Now every whole record is kept (not only those before the damage), the file as it was is put aside as
+  `records.log.damaged`, and files without a record are recorded again. The next report says so once.
+- **Folders that differ only in case**, on a disk that ignores case: the files of the second were written into the first
+  and then recorded as its own. They are skipped, with the reason.
+- **Windows took the executable bit from a script** when it was edited there, or by a `full` pass.
+- Nothing is made outside the folder through a junction (empty folders were).
+
+**Passes that stopped**
+
+- **One file held by another program** (EBUSY, EPERM, EACCES) stopped the whole pass. It is left as the index has it and
+  reported with `retry: true`; the rest is synced. A folder that cannot be listed, the same.
+- **`.hromada-ignore` that cannot be read** counted as no rules: what it ignores was recorded and sent. The pass stops.
+- **A watcher's batch whose pass failed was forgotten.** It is tried again, less and less often; so is a file that
+  could not be read. A pass the folder paused (a mass change) still waits for an event or for the person.
+- **`every` shorter than a pass** lined passes up without end, and `close()` waited for all of them.
+- **`until` ends writing too**: an owner's pass now revokes a guest whose time is over (SPEC 5.2 asked the owner for it,
+  and nothing called `expireGrants`). `SyncReport.expired` names them.
+- A row of `**/` in an ignore rule took the matcher seconds per path.
+
+**Faster** (10 000 files, Windows, NTFS): first scan 5.0 -> 2.3 s, an unchanged rescan 0.62 -> 0.26 s, `syncNow()` of a link
+1.2 -> 0.26 s (its second half no longer scans). `mayRead`, asked for every chunk served, no longer goes over every
+record. `compact()` lasts: the next pass used to append again all that it had left out.
+
 ## 0.6.4 - 2026-12-01
 
 What an app with folders shared between people needs. Additions only: the format, the engine and the wire do not change.

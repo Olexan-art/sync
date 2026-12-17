@@ -279,12 +279,20 @@ export class SyncLink {
       if (unmet) this.retryLater();
       else this.retryMs = 0;
       await this.inviteNamed();
-      if (this.o.every && Date.now() - this.lastSync >= this.o.every) await this.syncNow();
+      // one at a time, the interval counted from the end of a pass: a pass longer than `every` must not line up others
+      if (this.o.every && !this.periodic && Date.now() - this.lastSync >= this.o.every) {
+        this.periodic = true;
+        await this.syncNow().finally(() => {
+          this.periodic = false;
+          this.lastSync = Date.now();
+        });
+      }
     } catch (e) {
       this.o.onError?.(e);
     }
   }
   private lastSync = 0;
+  private periodic = false;
   private retryMs = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
   private retryLater() {
@@ -303,9 +311,10 @@ export class SyncLink {
       this.lastSync = Date.now();
       const first = await this.folder.sync(o);
       for (const dev of this.mesh.members().map((m) => m.dev)) await this.pullFrom(dev).catch(() => undefined);
-      // the second pass applies what the pulls brought; with paths given, the disk was just looked at - no second scan
-      const second = await this.folder.sync(o.paths ? { paths: [] } : o);
-      if (first.recorded.length || second.recorded.length) await this.pokeAll();
+      // the second pass applies what the pulls brought; the disk was just looked at - no second scan (a file made since
+      // then is never written over: materialize looks before it puts one in place)
+      const second = await this.folder.sync({ ...o, paths: [] });
+      if (first.recorded.length || second.recorded.length || first.expired) await this.pokeAll();
       return merge(first, second);
     });
   }
@@ -586,7 +595,7 @@ export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string
 }
 
 function merge(a: SyncReport, b: SyncReport): SyncReport {
-  return { recorded: [...a.recorded, ...b.recorded], applied: [...a.applied, ...b.applied], trashed: [...a.trashed, ...b.trashed], skipped: [...a.skipped, ...b.skipped] };
+  return { recorded: [...a.recorded, ...b.recorded], applied: [...a.applied, ...b.applied], trashed: [...a.trashed, ...b.trashed], skipped: [...a.skipped, ...b.skipped], ...(a.expired || b.expired ? { expired: [...(a.expired ?? []), ...(b.expired ?? [])] } : {}) };
 }
 
 /** Links a synced folder to a mesh: serves it to the members that may read it, and pulls from them. */

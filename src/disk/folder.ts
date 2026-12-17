@@ -36,6 +36,9 @@ export interface DiskEntry {
   chunks: [number, string][];
   /** The vector of the version this content is (what a local edit of it builds on). */
   vector: HexRef[];
+  /** 0.6.5: the name on this disk, from the root, when it is not the folder's path letter for letter: the same name in
+   * another Unicode form (a zip made on macOS writes "й" as two characters). */
+  real?: string;
 }
 
 /** PLAN.md 4: this replica's own policy. `both`: its changes are announced and the others' applied; `send`: its changes
@@ -100,7 +103,10 @@ export interface SyncReport {
   recorded: string[];
   applied: string[];
   trashed: string[];
-  skipped: { path: string; reason: string }[];
+  /** `retry` (0.6.5): only for now - the file could not be read or replaced at that moment; a watcher tries it again. */
+  skipped: { path: string; reason: string; retry?: true }[];
+  /** 0.6.5, at an owner: replicas whose `until` passed, now revoked by a signed record. */
+  expired?: string[];
 }
 
 export interface Marker {
@@ -148,6 +154,17 @@ const keyOf = (e: { type: "file" | "dir"; size?: number; exec?: boolean; sha256?
 const contentOf = (d: DiskEntry) => (d.type === "dir" ? { type: "dir" as const, mtime: Math.floor(d.mtimeMs) } : { type: "file" as const, size: d.size, mtime: Math.floor(d.mtimeMs), sha256: fromHex(d.sha256!), chunks: d.chunks.map(([len, sha]) => ({ len, sha: fromHex(sha) })), ...(d.exec ? { exec: true } : {}) });
 const sameStat = (a: Stats, b: { size: number; mtimeMs: number; ino: number; ctimeMs?: number }) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && (b.ctimeMs === undefined || a.ctimeMs === b.ctimeMs);
 const depth = (p: string) => p.split("/").length;
+/** The entry `e` of path `p`, whose name on this disk is `rel`. */
+const named = (e: DiskEntry, p: string, rel: string): DiskEntry => {
+  if (e.real === (rel === p ? undefined : rel)) return e;
+  const { real: _, ...rest } = e;
+  return rel === p ? rest : { ...rest, real: rel };
+};
+/** A file or folder that is there but cannot be read now: another program holds it, or no permission. */
+const unreadable = (e: unknown) => ["EBUSY", "EPERM", "EACCES"].includes((e as NodeJS.ErrnoException)?.code ?? "");
+const gone = (e: unknown) => ["ENOENT", "ENOTDIR"].includes((e as NodeJS.ErrnoException)?.code ?? "");
+// biome-ignore lint/suspicious/noControlCharactersInRegex: every ASCII character, the control ones too
+const isAscii = (s: string) => /^[\x00-\x7f]*$/.test(s);
 
 export class SyncFolder {
   readonly replica: Replica;
@@ -267,7 +284,7 @@ export class SyncFolder {
   }
 
   private async load() {
-    const { items } = await readLog(this.fs, STATE(this.stateDir, "records.log"));
+    const { items, cut, damaged, missing } = await readLog(this.fs, STATE(this.stateDir, "records.log"));
     const recs = items.filter((x): x is Extract<LogItem, { kind: "record" }> => x.kind === "record");
     const stubs = items.filter((x): x is Extract<LogItem, { kind: "stub" }> => x.kind === "stub").map((x) => x.stub);
     this.replica.receiveRecords(recs);
@@ -285,10 +302,41 @@ export class SyncFolder {
       }
     }
     this.index.dirty = false;
+    if (cut || damaged || missing) this.forgetLost(damaged || missing);
+    for (const e of this.index.values()) if (e.real !== undefined) this.renamed = true;
     this.trash = await this.readJson<TrashItem[]>("trash.json", []);
     this.trashWritten = JSON.stringify(this.trash);
     await this.recover();
     this.caseInsensitive = await this.probeCase();
+  }
+
+  /** 0.6.5: the record log lost records (a damaged disk, a deleted file). An index entry says "this file is in step with
+   * the folder", and without its record the folder's state would look like someone deleted the file - it would go to the
+   * trash. So an entry no held record accounts for is forgotten: the file is looked at as a new one, and recorded again. */
+  private forgetLost(tell: boolean) {
+    let n = 0;
+    for (const [p, e] of [...this.index]) {
+      const want = keyOf(e);
+      if (this.replica.acceptedAt(p).some((h) => h.rec.kind !== "delete" && keyOf({ type: h.rec.type!, size: h.rec.size ?? 0, exec: !!h.rec.exec, ...(h.rec.sha256 ? { sha256: h.rec.sha256 } : {}) }) === want)) continue;
+      this.index.delete(p);
+      n++;
+    }
+    if (n || (tell && this.index.size)) this.notices.push({ path: "", reason: `the record log was damaged or missing: ${n} files and folders are recorded again as they are on this disk` });
+  }
+  /** Said once, in the next pass's report. */
+  private notices: SyncReport["skipped"] = [];
+
+  /** Whether any name on this disk differs from its path (only then the lookups below are needed). */
+  private renamed = false;
+  /** Where `p` is on this disk: under the name its folder really holds (`real`), which may be another Unicode form. */
+  private at(p: string, e: DiskEntry | undefined = this.index.get(p)): string {
+    if (!this.renamed) return join(this.root, p);
+    if (e?.real !== undefined) return join(this.root, e.real);
+    for (let k = p.lastIndexOf("/"); k > 0; k = p.lastIndexOf("/", k - 1)) {
+      const real = this.index.get(p.slice(0, k))?.real;
+      if (real !== undefined) return join(this.root, real + p.slice(k));
+    }
+    return join(this.root, p);
   }
 
   private async readJson<T>(name: string, fallback: T): Promise<T> {
@@ -395,7 +443,9 @@ export class SyncFolder {
     const items: LogItem[] = [...snap.records.map((r) => ({ kind: "record" as const, ...r })), ...snap.stubs.map((stub) => ({ kind: "stub" as const, stub }))];
     const bytes = Buffer.concat(items.map(encodeItem));
     await this.fs.writeDurable(file, bytes);
-    this.written = new Set([...snap.records.map((r) => key32(sha(r.bytes))), ...snap.stubs.map((s) => "s" + key32(s.leaf))]);
+    // what the snapshot left out stays marked as written: the replica still holds it in memory, and the next persist
+    // would append all of it again
+    for (const s of snap.stubs) this.written.add("s" + key32(s.leaf));
     return { before, after: bytes.length };
   }
 
@@ -468,7 +518,7 @@ export class SyncFolder {
         if (this.tooBig(d)) continue; // 0.6.4: over the folder's limit, kept here only
         const rec = this.replica.write(p, contentOf(d), { basis: every(p) });
         this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
-      this.notePlaces(join(this.root, p), d.chunks);
+        this.notePlaces(this.at(p, d), d.chunks);
         out.push(p);
       }
       for (const p of paths.filter((x) => !disk.has(x)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1))) {
@@ -497,7 +547,7 @@ export class SyncFolder {
         const d = disk.get(p);
         if (d) {
           if (d.type === "file") await this.removeLocal(p, d, d, report);
-          else await this.fs.rmdir(join(this.root, p)).catch(() => undefined); // a folder with nothing local left in it
+          else await this.fs.rmdir(this.at(p, d)).catch(() => undefined); // a folder with nothing local left in it
         }
         this.index.delete(p); // the network's version is written by the pass below
         out.push(p);
@@ -534,14 +584,15 @@ export class SyncFolder {
     const stem = dot > 0 ? name.slice(0, dot) : name;
     const ext = dot > 0 ? name.slice(dot) : "";
     const t = new Date().toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+    const abs = this.at(p, d);
     for (let n = 1; ; n++) {
       const rel = `${dir}${stem}.local-${t}${n > 1 ? `-${n}` : ""}${ext}`;
-      if (await this.fs.lstat(join(this.root, rel)).then(() => true, () => false)) continue;
-      const abs = join(this.root, p);
+      const to = join(dirname(abs), rel.slice(slash + 1));
+      if (await this.fs.lstat(to).then(() => true, () => false)) continue;
       await this.inside(dirname(abs));
       const st = await this.fs.lstat(abs);
       if (!sameStat(st, d)) throw Object.assign(new Error("changed while syncing (left for the next scan)"), { code: "changed" });
-      await this.fs.rename(abs, join(this.root, rel));
+      await this.fs.rename(abs, to);
       return rel;
     }
   }
@@ -583,7 +634,7 @@ export class SyncFolder {
   }
 
   private async syncNow(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean }): Promise<SyncReport> {
-    const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
+    const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: this.notices.splice(0) };
     // SYNC_TIMING=1: how long each phase of a pass took (for measuring large folders)
     const t = process.env.SYNC_TIMING === "1" ? { at: performance.now(), out: [] as string[] } : undefined;
     const lap = (name: string) => {
@@ -596,6 +647,10 @@ export class SyncFolder {
     this.ignore = await this.loadIgnore();
     const disk = o.paths && !o.full ? await this.scanPaths(report, o.paths) : await this.scan(report, o.full);
     lap("scan");
+    // 0.6.5: an owner's pass ends the rights whose `until` has passed (SPEC 5.2) - reading stops by the clock at once,
+    // writing only with a signed revocation
+    const expired = this.replica.isOwner() ? this.replica.expireGrants() : [];
+    if (expired.length) report.expired = expired;
     await this.record(disk, report, o.confirmMass);
     lap("record");
     // conflicts are recorded as soon as a writer sees them, so their copies become ordinary files everywhere (a
@@ -653,8 +708,11 @@ export class SyncFolder {
   private async textAt(abs: string): Promise<string> {
     try {
       return new TextDecoder().decode(await this.fs.readFile(abs));
-    } catch {
-      return "";
+    } catch (e) {
+      // no such file: no rules. One that is there but cannot be read now stops the pass: without its rules, what it
+      // ignores (a .env, node_modules) would be recorded and sent to everyone
+      if (gone(e) || (e as NodeJS.ErrnoException).code === "EISDIR") return "";
+      throw e;
     }
   }
 
@@ -668,16 +726,59 @@ export class SyncFolder {
 
   /** Everything under the folder `rel` ("" = the root) into `disk`. */
   private async walk(disk: Map<string, DiskEntry>, rel: string, full: boolean, report: SyncReport): Promise<void> {
-    const entries = await this.fs.readdir(rel ? join(this.root, rel) : this.root);
-    for (const e of entries) {
-      const p = (rel ? `${rel}/${e.name}` : e.name).normalize("NFC");
-      if (await this.visit(disk, p, join(this.root, rel, e.name), await this.fs.lstat(join(this.root, rel, e.name)), full, report)) await this.walk(disk, rel ? `${rel}/${e.name}` : e.name, full, report);
+    let entries: Awaited<ReturnType<DiskFs["readdir"]>>;
+    try {
+      entries = await this.fs.readdir(rel ? join(this.root, rel) : this.root);
+    } catch (e) {
+      if (!rel || !(gone(e) || unreadable(e))) throw e;
+      if (unreadable(e)) this.keep(disk, rel.normalize("NFC"), e, report);
+      return;
     }
+    const names = new Set(entries.map((e) => e.name));
+    const dirs: string[] = [];
+    let next = 0;
+    const one = async () => {
+      while (next < entries.length) {
+        const name = entries[next++]!.name;
+        const at = rel ? `${rel}/${name}` : name;
+        const p = at.normalize("NFC");
+        if (name !== name.normalize("NFC") && names.has(name.normalize("NFC"))) {
+          report.skipped.push({ path: p, reason: "two files here have this name, written in two Unicode forms: only one is synced" });
+          continue;
+        }
+        let st: Stats;
+        try {
+          st = await this.fs.lstat(join(this.root, at));
+        } catch (e) {
+          if (gone(e)) continue;
+          if (!unreadable(e)) throw e;
+          this.keep(disk, p, e, report);
+          continue;
+        }
+        if (await this.visit(disk, p, at, st, full, report)) dirs.push(at);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(PARALLEL_READS, entries.length) }, one));
+    for (const d of dirs) await this.walk(disk, d, full, report);
   }
 
-  /** One file or folder seen on disk into `disk`, as a scan takes it; true for a folder to go into. */
-  private async visit(disk: Map<string, DiskEntry>, p: string, abs: string, st: Stats, full: boolean, report: SyncReport): Promise<boolean> {
+  /** What cannot be read now is taken as the index has it, with everything in it: never a delete, and no reason to stop
+   * the pass for the rest of the folder. */
+  private keep(disk: Map<string, DiskEntry>, p: string, e: unknown, report: SyncReport) {
+    if (this.ignore.ignored(p, false) || this.ignore.ignored(p, true)) return;
+    report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code}: cannot be read now (left for the next scan)`, retry: true });
+    const was = this.index.get(p);
+    if (!was) return;
+    disk.set(p, was);
+    if (was.type === "dir") for (const [k, x] of this.index) if (k.startsWith(p + "/")) disk.set(k, x);
+  }
+
+  /** One file or folder seen on disk (as `rel`, its name there) into `disk`, as a scan takes it; true for a folder to go
+   * into. */
+  private async visit(disk: Map<string, DiskEntry>, p: string, rel: string, st: Stats, full: boolean, report: SyncReport): Promise<boolean> {
     if (this.ignore.ignored(p, st.isDirectory())) return false;
+    if (rel !== p) this.renamed = true;
+    const put = (e: DiskEntry) => void disk.set(p, named(e, p, rel));
     try {
       checkPath(p);
     } catch {
@@ -689,29 +790,37 @@ export class SyncFolder {
       return false;
     }
     if (st.isDirectory()) {
-      disk.set(p, { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: this.index.get(p)?.vector ?? [] });
+      put({ type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: this.index.get(p)?.vector ?? [] });
       return true;
     }
     if (st.isFile()) {
       const prev = this.index.get(p);
       if (!full && prev && prev.type === "file" && prev.ctimeMs !== undefined && sameStat(st, prev)) {
-        disk.set(p, prev);
+        put(prev);
         return false;
       }
       // 0.6.4: over the folder's limit, never recorded: not read either (a light entry, so it is neither hashed on every
       // pass nor taken for a delete)
       const max = this.limits.maxFileBytes;
       if (max !== undefined && st.size > max) {
-        disk.set(p, { type: "file", size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: this.isExec(st), chunks: [], vector: prev?.vector ?? [] });
+        put({ type: "file", size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: this.isExec(st, prev), chunks: [], vector: prev?.vector ?? [] });
         return false;
       }
-      const h = await this.hash(abs);
+      let h: Awaited<ReturnType<SyncFolder["hash"]>>;
+      try {
+        h = await this.hash(join(this.root, rel));
+      } catch (e) {
+        if (gone(e)) return false;
+        if (!unreadable(e)) throw e;
+        this.keep(disk, p, e, report);
+        return false;
+      }
       if (!h) {
-        report.skipped.push({ path: p, reason: "changing while read (left for the next scan)" });
+        report.skipped.push({ path: p, reason: "changing while read (left for the next scan)", retry: true });
         if (prev) disk.set(p, prev); // not a delete
         return false;
       }
-      disk.set(p, { type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st), sha256: h.sha256, chunks: chunkList(h.chunks, h.sha256), vector: prev?.vector ?? [] });
+      put({ type: "file", size: h.size, mtimeMs: h.st.mtimeMs, ctimeMs: h.st.ctimeMs, ino: h.st.ino, exec: this.isExec(h.st, prev), sha256: h.sha256, chunks: chunkList(h.chunks, h.sha256), vector: prev?.vector ?? [] });
       return false;
     }
     report.skipped.push({ path: p, reason: "not a file or a folder" });
@@ -742,52 +851,93 @@ export class SyncFolder {
       if (was?.type === "dir") for (const k of [...disk.keys()]) if (k.startsWith(p + "/")) disk.delete(k);
     };
     const queue = [...scopes];
+    // what a folder really holds, its names as they are (one readdir per folder per pass)
     const listed = new Map<string, string[]>();
+    const namesIn = async (rel: string) => {
+      let names = listed.get(rel);
+      if (!names) {
+        names = await this.fs.readdir(rel ? join(this.root, rel) : this.root).then((es) => es.map((e) => e.name), (e) => {
+          if (gone(e)) return [] as string[];
+          throw e;
+        });
+        listed.set(rel, names);
+      }
+      return names;
+    };
+    // the name on disk of a path given in NFC: itself, or the same name in another Unicode form
+    const onDisk = new Map<string, string>();
+    const realOf = async (p: string): Promise<string> => {
+      if (isAscii(p)) return p;
+      const known = onDisk.get(p);
+      if (known !== undefined) return known;
+      const k = p.lastIndexOf("/");
+      const parent = k < 0 ? "" : await realOf(p.slice(0, k));
+      const name = p.slice(k + 1);
+      let real = name;
+      if (!isAscii(name)) {
+        const names = await namesIn(parent);
+        if (!names.includes(name)) real = names.find((n) => n.normalize("NFC") === name) ?? name;
+      }
+      const rel = parent ? `${parent}/${real}` : real;
+      onDisk.set(p, rel);
+      return rel;
+    };
     const done = new Set<string>();
-    while (queue.length) {
-      const p = queue.shift()!;
-      if (done.has(p)) continue;
-      done.add(p);
+    const look = async (p: string) => {
       drop(p);
       // the folders on the way must be real folders (a full scan neither goes through a link nor into a file)
       const segs = p.split("/");
       let ok = true;
       for (let i = 1; i < segs.length && ok; i++) {
         const a = segs.slice(0, i).join("/");
-        const st = await this.fs.lstat(join(this.root, a)).catch(() => undefined);
+        const st = await this.fs.lstat(join(this.root, await realOf(a))).catch(absent);
         if (!st?.isDirectory() || st.isSymbolicLink()) {
           // a folder on the way is gone, or is a file or a link now: that folder itself changed - look at it (it takes
           // its subtree, this path with it)
           ok = false;
           if (!this.ignore.ignored(a, true)) queue.push(a);
         } else if (this.ignore.ignored(a, true)) ok = false;
-        else if (!disk.has(a)) await this.visit(disk, a, join(this.root, a), st, false, report);
+        else if (!disk.has(a)) await this.visit(disk, a, await realOf(a), st, false, report);
       }
-      if (!ok) continue;
+      if (!ok) return;
       const name = segs[segs.length - 1]!;
       const parent = segs.slice(0, -1).join("/");
       // the name as its folder holds it: on a disk that ignores case, lstat("Foo.md") also finds "foo.md" (one readdir
       // per folder per pass; a case-sensitive disk needs none, lstat is exact there)
       if (this.caseInsensitive) {
-        let names = listed.get(parent);
-        if (!names) {
-          names = await this.fs.readdir(parent ? join(this.root, parent) : this.root).then((es) => es.map((e) => e.name.normalize("NFC")), () => [] as string[]);
-          listed.set(parent, names);
-        }
+        const names = (await namesIn(await realOf(parent))).map((n) => n.normalize("NFC"));
         if (!names.includes(name)) {
           for (const other of names) if (other.toLowerCase() === name.toLowerCase()) queue.push(parent ? `${parent}/${other}` : other);
-          continue; // gone (with its subtree), or only under another case
+          return; // gone (with its subtree), or only under another case
         }
       }
-      const st = await this.fs.lstat(join(this.root, p)).catch(() => undefined);
-      if (!st) continue;
-      if (await this.visit(disk, p, join(this.root, p), st, false, report)) await this.walk(disk, p, false, report);
+      const rel = await realOf(p);
+      const st = await this.fs.lstat(join(this.root, rel)).catch(absent);
+      if (!st) return;
+      if (await this.visit(disk, p, rel, st, false, report)) await this.walk(disk, rel, false, report);
+    };
+    const absent = (e: unknown) => {
+      if (gone(e)) return undefined;
+      throw e; // there, but not to be read now: never taken for a delete
+    };
+    while (queue.length) {
+      const p = queue.shift()!;
+      if (done.has(p)) continue;
+      done.add(p);
+      try {
+        await look(p);
+      } catch (e) {
+        if (!unreadable(e)) throw e;
+        this.keep(disk, p, e, report);
+      }
     }
     return disk;
   }
 
-  private isExec(st: Stats): boolean {
-    return (this.o.platform ?? process.platform) !== "win32" && (st.mode & 0o111) !== 0;
+  /** Windows has no such bit: what the folder says of the file stands (an edit there must not take it from a script). */
+  private isExec(st: Stats, prev?: DiskEntry): boolean {
+    if ((this.o.platform ?? process.platform) === "win32") return prev?.exec ?? false;
+    return (st.mode & 0o111) !== 0;
   }
 
   /** Content-defined chunks and the SHA-256 of a file; undefined when it changed while being read (three tries). */
@@ -888,7 +1038,7 @@ export class SyncFolder {
       }
       const rec = this.replica.write(p, contentOf(d), { basis: this.basisFor(p, i) });
       this.index.set(p, { ...d, vector: toHexRefs(rec.vector!) });
-      this.notePlaces(join(this.root, p), d.chunks);
+      this.notePlaces(this.at(p, d), d.chunks);
       report.recorded.push(p);
     }
     for (const p of deletes) {
@@ -940,7 +1090,7 @@ export class SyncFolder {
     // decided among the names that differ only in case, for the paths going on
     const taken = new Map<string, string>();
     if (this.caseInsensitive && paths.length) {
-      const wanted = new Set(paths.map(caseKey));
+      const wanted = new Set(paths.flatMap((p) => [p, ...parents(p)]).map(caseKey));
       const groups = new Map<string, string[]>();
       for (const p of view.keys()) {
         const k = caseKey(p);
@@ -1030,6 +1180,12 @@ export class SyncFolder {
         report.skipped.push({ path: p, reason: `another name differs only in case (${taken.get(caseKey(p))}) on this case-insensitive disk` });
         continue;
       }
+      // 0.6.5: nor what is in such a folder: written into the other one, it would come back as that folder's own file
+      const twin = v && this.caseInsensitive ? parents(p).find((q) => (taken.get(caseKey(q)) ?? q) !== q) : undefined;
+      if (twin !== undefined) {
+        report.skipped.push({ path: p, reason: `its folder ${twin} differs only in case from ${taken.get(caseKey(twin))} on this case-insensitive disk` });
+        continue;
+      }
       if (v && parents(p).some((q) => view.get(q)?.type === "file" || disk.get(q)?.type === "file")) {
         report.skipped.push({ path: p, reason: "a file stands where its folder should be" });
         continue;
@@ -1042,11 +1198,12 @@ export class SyncFolder {
             await this.removeLocal(p, i!, d, report);
             if (this.index.has(p)) continue;
           }
-          await this.inside(join(this.root, p, ".."));
-          await this.fs.mkdir(join(this.root, p));
-          this.unsynced(join(this.root, p));
-          const st = await this.fs.lstat(join(this.root, p));
-          const entry: DiskEntry = { type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) };
+          const abs = this.at(p, d);
+          await this.inside(dirname(abs));
+          await this.fs.mkdir(abs);
+          this.unsynced(abs);
+          const st = await this.fs.lstat(abs);
+          const entry = named({ type: "dir", size: 0, mtimeMs: st.mtimeMs, ino: st.ino, exec: false, chunks: [], vector: toHexRefs(v.vector) }, p, relOf(this.root, abs));
           this.index.set(p, entry);
           this.synced.set(v, entry);
           report.applied.push(p);
@@ -1073,12 +1230,12 @@ export class SyncFolder {
   }
 
   private async removeLocal(p: string, i: DiskEntry, d: DiskEntry | undefined, report: SyncReport) {
-    const abs = join(this.root, p);
-    await this.inside(dirname(abs));
+    const abs = this.at(p, d);
     if (!d) {
       this.index.delete(p);
       return;
     }
+    await this.inside(dirname(abs));
     if (i.type === "dir") {
       try {
         await this.fs.rmdir(abs);
@@ -1091,12 +1248,12 @@ export class SyncFolder {
     }
     const st = await this.fs.lstat(abs);
     if (!sameStat(st, d)) {
-      report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+      report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)", retry: true });
       return;
     }
     const trash = await this.trashPath(p);
     const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
-    await this.journal({ id, op: "trash", target: p, trash });
+    await this.journal({ id, op: "trash", target: relOf(this.root, abs), trash });
     await this.fs.rename(abs, join(this.root, trash));
     this.trash.push({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
     this.notePlaces(join(this.root, trash), i.chunks);
@@ -1131,10 +1288,21 @@ export class SyncFolder {
   /** Writes a file of the folder's state: built from chunks next to the target, checked, then put in place by rename,
    * the old file going to the trash first (PLAN.md 8.3). */
   private async materialize(p: string, v: Entry, d: DiskEntry | undefined, report: SyncReport) {
-    const abs = join(this.root, p);
+    const abs = this.at(p, d);
     const dir = dirname(abs);
-    await this.fs.mkdir(dir);
-    await this.inside(dir);
+    // the nearest folder that is there must be inside, before anything is made in it (a junction leads out)
+    for (let at = dir; ; at = dirname(at)) {
+      try {
+        await this.inside(at);
+        if (at !== dir) {
+          await this.fs.mkdir(dir);
+          await this.inside(dir);
+        }
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT" || at === resolve(this.root) || at === dirname(at)) throw e;
+      }
+    }
     if (d?.type === "dir") {
       // a file won over a folder of that name: the folder must be empty by now (its files were removed first)
       try {
@@ -1146,6 +1314,9 @@ export class SyncFolder {
       this.index.delete(p);
       d = undefined;
     }
+    const stands = () => this.fs.lstat(abs).then(() => true, (e) => !gone(e));
+    const unseen = () => void report.skipped.push({ path: p, reason: "something not scanned yet stands here (left for the next scan)", retry: true });
+    if (!d && (await stands())) return unseen(); // before its bytes are asked for
     const part = join(dir, `.${hex(sha(new TextEncoder().encode(p))).slice(0, 16)}${PART_SUFFIX}`);
     await this.fs.rm(part);
     const want = hex(v.sha256!);
@@ -1175,14 +1346,19 @@ export class SyncFolder {
       const st = await this.fs.lstat(abs);
       if (!sameStat(st, d)) {
         await this.fs.rm(part);
-        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)", retry: true });
         return;
       }
       trash = await this.trashPath(p);
+    } else if (await stands()) {
+      // 0.6.5: the scan saw nothing here, and now something stands here: a file made while the chunks came, one a pass
+      // without a scan never looked at, or another file this name also opens (a Windows 8.3 name). Never written over
+      await this.fs.rm(part);
+      return unseen();
     }
     // the journal guards a replace (the old file moves to the trash first). A new file needs none: a crash before the
     // rename leaves only a .part (written again next time), after it the file is there and the next scan knows it
-    if (trash) await this.journal({ id, op: "replace", target: p, part: relOf(this.root, part), trash, sha256: want });
+    if (trash) await this.journal({ id, op: "replace", target: relOf(this.root, abs), part: relOf(this.root, part), trash, sha256: want });
     if (trash && d) {
       await this.fs.rename(abs, join(this.root, trash));
       const moved = await this.fs.lstat(join(this.root, trash));
@@ -1192,7 +1368,7 @@ export class SyncFolder {
         await this.fs.rename(join(this.root, trash), abs);
         await this.fs.rm(part);
         await this.journalDone(id);
-        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)" });
+        report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)", retry: true });
         return;
       }
       this.trash.push({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
@@ -1221,7 +1397,7 @@ export class SyncFolder {
     } else this.unsynced(dir); // made durable once per folder, before the index that names the file is written
     if ((this.o.platform ?? process.platform) !== "win32") await this.fs.chmod(abs, v.exec ? 0o755 : 0o644);
     const st = await this.fs.lstat(abs);
-    const entry: DiskEntry = { type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) };
+    const entry = named({ type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) }, p, relOf(this.root, abs));
     this.index.set(p, entry);
     this.synced.set(v, entry); // in step: the next pass skips it
     this.notePlaces(abs, entry.chunks);
@@ -1290,7 +1466,7 @@ export class SyncFolder {
           at += len;
         }
       };
-      for (const [p, e] of this.index) add(join(this.root, p), e.chunks);
+      for (const [p, e] of this.index) add(this.at(p, e), e.chunks);
       for (const t of this.trash) add(join(this.root, t.trash), t.chunks);
       for (const l of m.values()) this.placesCount += l.length;
       this.places = m;
@@ -1383,6 +1559,8 @@ const sameRefs = (a: readonly HexRef[], b: readonly HexRef[]) => a.length === b.
 
 /** How many new files are written at once. */
 const PARALLEL_WRITES = 8;
+/** 0.6.5: how many files of a folder are looked at (and, when changed, hashed) at once by a scan. */
+const PARALLEL_READS = 8;
 
 /** A Map that knows whether it changed since it was last written. */
 class DirtyMap<K, V> extends Map<K, V> {
@@ -1403,7 +1581,7 @@ class DirtyMap<K, V> extends Map<K, V> {
 }
 
 /** The same stat as the index has (a folder's entry is made again on every scan). */
-const sameEntryStat = (a: DiskEntry, b: DiskEntry) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.exec === b.exec;
+const sameEntryStat = (a: DiskEntry, b: DiskEntry) => a.size === b.size && a.mtimeMs === b.mtimeMs && a.ino === b.ino && a.ctimeMs === b.ctimeMs && a.exec === b.exec && a.real === b.real;
 
 /** A path from outside (a watcher, an editor) as the folder's paths are written: `/` separators, no `./` or leading
  * `/`, NFC. Undefined for one that leads out of the folder (`..`) or is absolute on another drive. */

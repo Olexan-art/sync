@@ -180,7 +180,7 @@ export class Replica {
     const p = this.state().policy;
     if (p.owners.has(principal)) return true;
     if (!p.readers.has(principal)) return false;
-    const hs = [...this.state().accepted].filter((h) => h.rec.kind === "acl" && hex(h.rec.subject!) === principal);
+    const hs = this.aclsOf(principal);
     const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
     return !heads.some((x) => x.rec.until && x.rec.until <= now);
   }
@@ -191,9 +191,31 @@ export class Replica {
     const p = this.state().policy;
     if (p.owners.has(principal)) return true;
     if (!p.writers.has(principal) || p.revoked.has(principal) || p.demoted.has(principal)) return false;
-    const hs = [...this.state().accepted].filter((h) => h.rec.kind === "acl" && hex(h.rec.subject!) === principal);
+    const hs = this.aclsOf(principal);
     const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
     return !heads.some((x) => x.rec.until && x.rec.until <= now);
+  }
+
+  /** The accepted acls per principal, kept while the policy they make is the state's (rights are asked for on every
+   * request of a peer: going over every record each time took longer than answering it). */
+  private acls?: { policy: State["policy"]; by: Map<string, Held[]> };
+  private aclsBySubject(): Map<string, Held[]> {
+    const st = this.state();
+    if (this.acls?.policy !== st.policy) {
+      const by = new Map<string, Held[]>();
+      for (const h of st.accepted) {
+        if (h.rec.kind !== "acl") continue;
+        const s = hex(h.rec.subject!);
+        const list = by.get(s);
+        if (list) list.push(h);
+        else by.set(s, [h]);
+      }
+      this.acls = { policy: st.policy, by };
+    }
+    return this.acls.by;
+  }
+  private aclsOf(principal: string): Held[] {
+    return this.aclsBySubject().get(principal) ?? [];
   }
 
   /** How far this replica holds every actor it knows without a gap: what to ask a peer for after (the cursor). */
@@ -380,10 +402,8 @@ export class Replica {
   expireGrants(now = Date.now()): string[] {
     const st = this.state();
     if (!st.policy.owners.has(this.principal)) return [];
-    const bySubject = new Map<string, Held[]>();
-    for (const h of st.accepted) if (h.rec.kind === "acl") bySubject.set(hex(h.rec.subject!), [...(bySubject.get(hex(h.rec.subject!)) ?? []), h]);
     const out: string[] = [];
-    for (const [subject, hs] of bySubject) {
+    for (const [subject, hs] of [...this.aclsBySubject()]) {
       if (st.policy.revoked.has(subject) || subject === this.folder.owner) continue;
       const heads = hs.filter((x) => !hs.some((y) => y !== x && compare(x.rec.vector!, y.rec.vector!) === "before"));
       if (!heads.some((x) => x.rec.until && x.rec.until <= now)) continue;
