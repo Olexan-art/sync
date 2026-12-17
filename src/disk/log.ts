@@ -52,11 +52,11 @@ export function encodeItem(it: LogItem): Uint8Array {
   return Buffer.concat([head, payload]);
 }
 
-/** Every whole frame of a log file, and where the whole part ends. */
-export function decodeLog(buf: Uint8Array): { items: LogItem[]; end: number } {
+/** Every whole frame of a log file from `from` on, and where the whole part ends. */
+export function decodeLog(buf: Uint8Array, from = 0): { items: LogItem[]; end: number } {
   const items: LogItem[] = [];
   const batches = new Map<string, { headerBytes: Uint8Array; sig: Uint8Array }>();
-  let at = 0;
+  let at = from;
   while (at + 12 <= buf.length) {
     const len = Buffer.from(buf.buffer, buf.byteOffset + at, 4).readUInt32LE(0);
     if (len > 64 * 1024 * 1024 || at + 12 + len > buf.length) break;
@@ -77,18 +77,50 @@ export function decodeLog(buf: Uint8Array): { items: LogItem[]; end: number } {
   return { items, end: at };
 }
 
-/** Reads a log, cutting a torn or damaged tail off the file. */
-export async function readLog(fs: DiskFs, file: string): Promise<{ items: LogItem[]; cut: number }> {
+/** The next whole frame after a damaged one at `bad`: where that one says it ends, else the first that checks out. */
+function nextFrame(buf: Uint8Array, bad: number): number | undefined {
+  const b = Buffer.from(buf.buffer, buf.byteOffset, buf.length);
+  const whole = (at: number, max: number) => {
+    if (at + 12 > b.length) return false;
+    const len = b.readUInt32LE(at);
+    // the smallest payload holds a signature and a leaf: 96 bytes and more (a run of zeros is no frame)
+    return len >= 96 && len <= max && at + 12 + len <= b.length && sha8(b.subarray(at + 12, at + 12 + len)).equals(b.subarray(at + 4, at + 12));
+  };
+  if (bad + 12 <= b.length) {
+    const jump = bad + 12 + b.readUInt32LE(bad);
+    if (whole(jump, 64 * 1024 * 1024)) return jump;
+  }
+  for (let at = bad + 1; at + 12 <= b.length; at++) if (whole(at, 1024 * 1024)) return at;
+  return undefined;
+}
+
+/** Reads a log. A torn tail (a crash while appending) is cut off the file. Damage with whole frames after it (a bad disk)
+ * is another matter: every whole frame is kept, the file as it was is put aside as `<file>.damaged`, and the log is
+ * written again from the whole frames. `missing`: there is no log at all. */
+export async function readLog(fs: DiskFs, file: string): Promise<{ items: LogItem[]; cut: number; damaged: boolean; missing: boolean }> {
   let buf: Uint8Array;
   try {
     buf = await fs.readFile(file);
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { items: [], cut: 0 };
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") return { items: [], cut: 0, damaged: false, missing: true };
     throw e;
   }
   const { items, end } = decodeLog(buf);
-  if (end < buf.length) await fs.truncate(file, end);
-  return { items, cut: buf.length - end };
+  if (end === buf.length) return { items, cut: 0, damaged: false, missing: false };
+  const good = [buf.subarray(0, end)];
+  for (let at = nextFrame(buf, end); at !== undefined; ) {
+    const more = decodeLog(buf, at);
+    for (const x of more.items) items.push(x);
+    if (more.end > at) good.push(buf.subarray(at, more.end));
+    at = more.end < buf.length ? nextFrame(buf, more.end) : undefined;
+  }
+  const kept = good.reduce((n, g) => n + g.length, 0);
+  if (good.length === 1) await fs.truncate(file, end);
+  else {
+    await fs.writeDurable(`${file}.damaged`, buf);
+    await fs.writeDurable(file, Buffer.concat(good));
+  }
+  return { items, cut: buf.length - kept, damaged: good.length > 1, missing: false };
 }
 
 /** Appends frames and makes them durable before returning. */

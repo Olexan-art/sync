@@ -11,7 +11,9 @@ interface Rule {
   dirOnly: boolean;
 }
 
-function globToRe(glob: string, anchored: boolean): RegExp {
+function globToRe(pattern: string, anchored: boolean): RegExp {
+  // "**/" said twice in a row says it once (and a row of them would take the matcher exponential time)
+  const glob = pattern.replace(/(?:\*\*\/){2,}/g, "**/");
   let re = "";
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i]!;
