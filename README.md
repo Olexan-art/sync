@@ -23,6 +23,16 @@ Version 0.6: real folders kept in step between the members of a hromada mesh, wi
 come next
 ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
+## New in 0.6.5
+
+- **No file lost** to a name the scan had not seen yet (a file made while the network's version was on its way, a
+  Windows 8.3 name), to a name in another Unicode form (zips from macOS), or to a damaged or missing record log.
+- **One file held by another program no longer stops the pass**; the watcher tries it again by itself.
+- **`until` ends writing too**: an owner revokes a guest whose time is over.
+- **2-4 times faster passes** (10 000 files: an unchanged rescan 0.62 -> 0.26 s, `syncNow()` 1.2 -> 0.26 s).
+
+The format and the wire are unchanged. Everything in [CHANGELOG.md](https://github.com/Olexan-art/sync/blob/main/CHANGELOG.md).
+
 ## What the engine guarantees
 
 - **Order does not matter.** The state of a folder is a pure function of the set of records a machine holds: every
