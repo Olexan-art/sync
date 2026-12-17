@@ -1,6 +1,19 @@
 # Changelog
 
-## 0.6.5 - unreleased
+## 0.6.6 - 2026-12-17
+
+What 0.6.5's review left, each with a test that fails on 0.6.5. Nothing on the wire or in the format changes.
+
+- **A watched link starts with a whole pass** (`linkFolder(..., { watch })`): what changed while the program was closed
+  makes no event, and waited for the next change near it.
+- **A crash after files went to the trash keeps them as trash items**: the journal now carries what the trash list
+  needs, and opening the folder lists them. They lay in `.hromada-trash` for good, unlisted and never pruned.
+- **A lock left by an earlier boot no longer holds the folder**: after a restart another program can have the pid it
+  names, and the folder said "locked" with nobody holding it. The boot is kept beside the lock (`lock.boot`); the lock
+  stays a bare pid, as 0.6.5 and before read it.
+- Example 07: a page not reached is not a page without JSON-LD (one retry; on day 2 it keeps day 1's record).
+
+## 0.6.5 - 2026-12-17
 
 Found by breaking things on purpose: each of these was reproduced first, and has a test that fails on 0.6.4. The
 format, the engine's rules and the wire do not change; a replica works with 0.6.4 ones as before.

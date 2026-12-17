@@ -23,12 +23,14 @@ Version 0.6: real folders kept in step between the members of a hromada mesh, wi
 come next
 ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
-## New in 0.6.5
+## New in 0.6.5 and 0.6.6
 
 - **No file lost** to a name the scan had not seen yet (a file made while the network's version was on its way, a
   Windows 8.3 name), to a name in another Unicode form (zips from macOS), or to a damaged or missing record log.
 - **One file held by another program no longer stops the pass**; the watcher tries it again by itself.
 - **`until` ends writing too**: an owner revokes a guest whose time is over.
+- **A watched folder starts with a whole pass**; a crash keeps its trash items; a lock left by an earlier boot no longer
+  holds the folder (0.6.6).
 - **2-4 times faster passes** (10 000 files: an unchanged rescan 0.62 -> 0.26 s, `syncNow()` 1.2 -> 0.26 s).
 
 The format and the wire are unchanged. Everything in [CHANGELOG.md](https://github.com/Olexan-art/sync/blob/main/CHANGELOG.md).
@@ -48,7 +50,7 @@ The format and the wire are unchanged. Everything in [CHANGELOG.md](https://gith
 
 ## How it was tested
 
-- 155 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 158 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -75,7 +77,7 @@ The format and the wire are unchanged. Everything in [CHANGELOG.md](https://gith
 | memory | ~4.2 KB per file (~420 MB for 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 155 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 158 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 

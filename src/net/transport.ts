@@ -138,6 +138,8 @@ export class SyncLink {
     // a member that arrives is pulled from at once, not at the next poll
     if (typeof mesh.onMembers === "function") this.off = mesh.onMembers(() => void this.tick());
     if (o.watch) this.watcher = watchFolder(folder, { ...(o.onError ? { onError: o.onError } : {}), ...(typeof o.watch === "object" ? o.watch : {}), onChange: (paths) => this.syncNow(paths ? { paths } : {}) });
+    // 0.6.6: and one whole pass at the start - what changed while nothing watched (the program was closed) is no event
+    if (this.watcher) void this.syncNow().catch((e) => this.o.onError?.(e));
     void this.tick();
   }
 
