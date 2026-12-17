@@ -3,6 +3,8 @@
 // a file edited at the wrong moment never costs a version. Blocks come from the folder, the trash, or `fetch` (the
 // transport, stage 0.4).
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { uptime } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
 import { cdcCut } from "@hromada/recpack/archive";
@@ -134,6 +136,8 @@ interface JournalBegin {
   part?: string;
   trash?: string;
   sha256?: string;
+  /** 0.6.6: what the trash list gets (the file's path, hash and time): a crash before the list is written loses no item. */
+  item?: { path: string; sha256?: string; time: number };
 }
 
 const stateOf = (root: string, o: { stateDir?: string }) => (o.stateDir ? resolve(o.stateDir) : join(root, STATE_DIR));
@@ -369,6 +373,7 @@ export class SyncFolder {
   async close(): Promise<void> {
     await this.exclusive(async () => {
       await this.persistNow();
+      await this.fs.rm(STATE(this.stateDir, "lock.boot"));
       await this.fs.rm(STATE(this.stateDir, "lock"));
     });
   }
@@ -1253,7 +1258,7 @@ export class SyncFolder {
     }
     const trash = await this.trashPath(p);
     const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
-    await this.journal({ id, op: "trash", target: relOf(this.root, abs), trash });
+    await this.journal({ id, op: "trash", target: relOf(this.root, abs), trash, item: { path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), time: Date.now() } });
     await this.fs.rename(abs, join(this.root, trash));
     this.trash.push({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
     this.notePlaces(join(this.root, trash), i.chunks);
@@ -1358,7 +1363,7 @@ export class SyncFolder {
     }
     // the journal guards a replace (the old file moves to the trash first). A new file needs none: a crash before the
     // rename leaves only a .part (written again next time), after it the file is there and the next scan knows it
-    if (trash) await this.journal({ id, op: "replace", target: relOf(this.root, abs), part: relOf(this.root, part), trash, sha256: want });
+    if (trash) await this.journal({ id, op: "replace", target: relOf(this.root, abs), part: relOf(this.root, part), trash, sha256: want, item: { path: p, ...(d?.sha256 ? { sha256: d.sha256 } : {}), time: Date.now() } });
     if (trash && d) {
       await this.fs.rename(abs, join(this.root, trash));
       const moved = await this.fs.lstat(join(this.root, trash));
@@ -1492,6 +1497,7 @@ export class SyncFolder {
       return;
     }
     const open = new Map<string, JournalBegin>();
+    const begun: JournalBegin[] = [];
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
       let e: JournalBegin & { state: string };
@@ -1500,7 +1506,10 @@ export class SyncFolder {
       } catch {
         continue; // a torn last line
       }
-      if (e.state === "begin") open.set(e.id, e);
+      if (e.state === "begin") {
+        open.set(e.id, e);
+        begun.push(e);
+      }
       else open.delete(e.id);
     }
     const exists = async (rel: string) => this.fs.lstat(join(this.root, rel)).then(() => true, () => false);
@@ -1524,6 +1533,17 @@ export class SyncFolder {
       }
       if (e.part) await this.fs.rm(join(this.root, e.part));
     }
+    // 0.6.6: a file moved to the trash by a pass that did not end (a crash before the trash list was written) stays a
+    // trash item - listed, shown, and pruned in its time; before, it lay in .hromada-trash for ever, known to nobody
+    const listed = new Set(this.trash.map((t) => t.trash));
+    let found = false;
+    for (const e of begun) {
+      if (!e.item || !e.trash || listed.has(e.trash) || !(await exists(e.trash))) continue;
+      this.trash.push({ trash: e.trash, path: e.item.path, ...(e.item.sha256 ? { sha256: e.item.sha256 } : {}), chunks: [], time: e.item.time });
+      listed.add(e.trash);
+      found = true;
+    }
+    if (found) await this.writeTrash(); // before the journal that names them is emptied
     await this.fs.writeDurable(STATE(this.stateDir, "journal"), new Uint8Array());
   }
 
@@ -1613,11 +1633,29 @@ async function rootCheck(fs: DiskFs, root: string, marker: Marker, confirm?: boo
   return st;
 }
 
-/** One process per folder: a lock file with the holder's pid; a stale one (its process is gone) is taken over. */
+/** 0.6.6: this boot of the machine - Linux's boot id, elsewhere the minute it started. */
+function bootMark(): string {
+  try {
+    return `id:${readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
+  } catch {
+    return `at:${Math.round((Date.now() - uptime() * 1000) / 60_000)}`;
+  }
+}
+/** Two marks of one boot (a start time read twice may differ by a clock's adjustment: five minutes are allowed). */
+const sameBoot = (a: string, b: string) => a === b || (a.startsWith("at:") && b.startsWith("at:") && Math.abs(Number(a.slice(3)) - Number(b.slice(3))) <= 5);
+
+/** One process per folder: a lock file with the holder's pid; a stale one (its process is gone) is taken over. 0.6.6:
+ * also one left by a boot before this one - after a restart, another program can have the pid it names, and the
+ * folder stayed locked with nobody holding it. The boot is kept beside the lock (`lock.boot`): the lock itself stays a
+ * bare pid, which is what replicas before 0.6.6 read. */
 async function lock(fs: DiskFs, stateDir: string) {
   const file = STATE(stateDir, "lock");
+  const boot = STATE(stateDir, "lock.boot");
   for (let i = 0; i < 2; i++) {
-    if (await fs.createExclusive(file, new TextEncoder().encode(String(process.pid)))) return;
+    if (await fs.createExclusive(file, new TextEncoder().encode(String(process.pid)))) {
+      await fs.writeDurable(boot, new TextEncoder().encode(bootMark()));
+      return;
+    }
     let pid = 0;
     try {
       pid = Number(new TextDecoder().decode(await fs.readFile(file)));
@@ -1631,7 +1669,9 @@ async function lock(fs: DiskFs, stateDir: string) {
     } catch (e) {
       alive = (e as NodeJS.ErrnoException).code === "EPERM";
     }
-    if (alive) throw new SyncError("locked", `another process (${pid}) runs this folder`);
+    const theirs = alive ? await fs.readFile(boot).then((b) => new TextDecoder().decode(b).trim(), () => "") : "";
+    if (alive && (!theirs || sameBoot(theirs, bootMark()))) throw new SyncError("locked", `another process (${pid}) runs this folder`);
+    await fs.rm(boot);
     await fs.rm(file);
   }
   throw new SyncError("locked", "could not take the folder's lock");
