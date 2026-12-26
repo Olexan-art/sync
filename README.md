@@ -87,7 +87,7 @@ It works with 0.6.x replicas both ways. Everything in [CHANGELOG.md](https://git
 
 ## How it was tested
 
-- 192 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 195 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -116,7 +116,7 @@ It works with 0.6.x replicas both ways. Everything in [CHANGELOG.md](https://git
 | memory | ~4.2 KB per file (~420 MB for 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 192 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 195 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 

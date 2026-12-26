@@ -442,38 +442,108 @@ test("0.7 with 0.6.6: large and small files go both ways between the two version
   await d.close();
 });
 
+/** An author, a relay (0.7) and a last one that never meets the author, all met; `gate`: what the relay's asking for a
+ * chunk waits for. */
+async function relayed(t: TestContext, last: string, gate: () => Promise<unknown>) {
+  const { ms, dirs, meshId } = await meshes(t, ["author", "relay", "last"]);
+  const seeing = (m: Mesh, names: string[], wait?: () => Promise<unknown>): MeshLike =>
+    new Proxy(m, {
+      get(o, k) {
+        if (k === "members") return () => m.members().filter((x) => names.includes(x.name ?? ""));
+        if (k === "call" && wait)
+          return async (...a: Parameters<Mesh["call"]>) => {
+            if (a[1] === "pvm-sync-chunk") await wait();
+            return m.call(...a);
+          };
+        const v = Reflect.get(o, k);
+        return typeof v === "function" ? v.bind(o) : v;
+      },
+    }) as unknown as MeshLike;
+  const lib = last === "0.7" ? { SyncFolder, linkFolder } : (old as unknown as { SyncFolder: typeof SyncFolder; linkFolder: typeof linkFolder });
+  const a = await SyncFolder.create(dirs[0]!, { meshId });
+  const jo = { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner };
+  const b = await SyncFolder.join(dirs[1]!, jo);
+  const c = await lib.SyncFolder.join(dirs[2]!, jo);
+  for (const f of [b, c]) await a.grant(f.replica.principal, RIGHTS.read | RIGHTS.write);
+  const links = [linkFolder(a, seeing(ms[0]!, ["relay"]), { pollMs: 100 }), linkFolder(b, seeing(ms[1]!, ["author", "last"], gate), { pollMs: 100 }), lib.linkFolder(c, seeing(ms[2]!, ["relay"]), { pollMs: 100 })] as const;
+  await links[0].syncNow();
+  await until("all have met", () => c.replica.mayWrite(c.replica.principal));
+  const big = noise(new Rng(13), 4_000_000);
+  return {
+    a, b, c, dirs, links, big,
+    lastDev: ms[2]!.dev,
+    async send() {
+      await fsp.writeFile(join(dirs[0]!, "big.bin"), big);
+      await links[0].syncNow();
+    },
+    async arrives() {
+      await until("at the last one", () => same(join(dirs[2]!, "big.bin"), big));
+      for (const l of [...links].reverse()) await l.close();
+    },
+  };
+}
+
 for (const last of ["0.7", "0.6.6"])
   test(`0.7 relay: a large file travels on through a replica to a ${last} one its author never meets`, async (t) => {
-    const { ms, dirs, meshId } = await meshes(t, ["author", "relay", "last"]);
-    /** `m`, seeing only these members; its chunks come slowly. */
-    const seeing = (m: Mesh, names: string[], ms = 0): MeshLike =>
-      new Proxy(m, {
-        get(o, k) {
-          if (k === "members") return () => m.members().filter((x) => names.includes(x.name ?? ""));
-          if (k === "call" && ms)
-            return async (...a: Parameters<Mesh["call"]>) => {
-              if (a[1] === "pvm-sync-chunk") await sleep(ms);
-              return m.call(...a);
-            };
-          const v = Reflect.get(o, k);
-          return typeof v === "function" ? v.bind(o) : v;
-        },
-      }) as unknown as MeshLike;
-    const lib = last === "0.7" ? { SyncFolder, linkFolder } : (old as unknown as { SyncFolder: typeof SyncFolder; linkFolder: typeof linkFolder });
-    const a = await SyncFolder.create(dirs[0]!, { meshId });
-    const jo = { meshId, folderId: a.replica.folder.folderId, owner: a.replica.folder.owner };
-    const b = await SyncFolder.join(dirs[1]!, jo);
-    const c = await lib.SyncFolder.join(dirs[2]!, jo);
-    for (const f of [b, c]) await a.grant(f.replica.principal, RIGHTS.read | RIGHTS.write);
-    const links = [linkFolder(a, seeing(ms[0]!, ["relay"]), { pollMs: 100 }), linkFolder(b, seeing(ms[1]!, ["author", "last"], 60), { pollMs: 100 }), lib.linkFolder(c, seeing(ms[2]!, ["relay"]), { pollMs: 100 })];
-    await links[0]!.syncNow();
-    await until("all have met", () => c.replica.mayWrite(c.replica.principal));
-    const big = noise(new Rng(13), 4_000_000);
-    await fsp.writeFile(join(dirs[0]!, "big.bin"), big);
-    await links[0]!.syncNow();
-    await until("at the last one", () => same(join(dirs[2]!, "big.bin"), big));
-    for (const l of links.reverse()) await l.close();
+    const w = await relayed(t, last, () => sleep(60));
+    await w.send();
+    await w.arrives();
   });
+
+test("0.7 relay: a 0.6.6 one is not told of a file still on its way to the relay, hears the rest, and gets it after", async (t) => {
+  let open!: () => void;
+  const gate = new Promise<void>((r) => (open = r));
+  let asks = 0;
+  const w = await relayed(t, "0.6.6", () => {
+    asks++;
+    return gate;
+  });
+  await w.send();
+  await until("the relay asks for it", () => asks > 0);
+  await fsp.writeFile(join(w.dirs[1]!, "relay.md"), "written at the relay");
+  const pass = w.links[1].syncNow({ paths: ["relay.md"] }); // ends when the large file is here
+  await w.links[2].syncNow();
+  await until("the relay's own file", async () => (await fsp.readFile(join(w.dirs[2]!, "relay.md"), "utf8").catch(() => "")) === "written at the relay");
+  assert.ok(!w.c.replica.view().has("big.bin"));
+  open();
+  await pass;
+  await w.arrives();
+});
+
+test("0.7 relay: a 0.6.6 one that asks between the news at the relay and the relay's pass still gets the file", async (t) => {
+  const w = await relayed(t, "0.6.6", () => sleep(5));
+  const real = w.b.receive.bind(w.b);
+  let asked = 0;
+  w.b.receive = async (...x) => {
+    const n = await real(...x);
+    if (n && w.b.replica.view().has("big.bin") && !asked++) await w.links[2].syncNow(); // its whole pass, just then
+    return n;
+  };
+  await w.send();
+  await w.arrives();
+  assert.equal(asked, 1);
+});
+
+test("0.7 relay: every chunk is to be had while the file is being put in place, under one name or the other", async (t) => {
+  const w = await relayed(t, "0.6.6", () => sleep(1));
+  const disk = w.b as unknown as { fs: typeof nodeFs };
+  const ask = async (x: object) => {
+    const got = await Promise.all(w.b.replica.view().get("big.bin")!.chunks.map((c) => w.links[1].answerChunk(w.lastDev, { sha: Buffer.from(c.sha).toString("hex"), ...x })));
+    return got.filter((r) => !(r as { data: string | null }).data).length;
+  };
+  let lacking: number | undefined;
+  disk.fs = { ...nodeFs, renameNew: async (from, to) => {
+    await nodeFs.renameNew!(from, to);
+    if (!to.endsWith("big.bin")) return;
+    const asking = ask({}); // the part's name is gone, and the file is not known under its own yet
+    await sleep(250);
+    void asking.then((n) => (lacking = n));
+  } };
+  await w.send();
+  await until("the answers", () => lacking !== undefined);
+  assert.equal(lacking, 0);
+  await w.arrives();
+});
 
 test("0.7 link: a file broken off goes on by itself when the peer is there again, with nothing else changing", async (t) => {
   const { ms, dirs, meshId } = await meshes(t, ["a", "b"]);

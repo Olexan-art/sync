@@ -15,6 +15,9 @@ Works with 0.6.x replicas both ways; the format and the stored files are the sam
 - **After a break a large file goes on from what has come**, after a restart too. What the part holds is read and
   checked chunk by chunk first, and the SHA-256 of the whole file decides at the end. A file that changed meanwhile
   takes from the part what the two versions share. A link goes on by itself when a peer is there again.
+- **A 0.6.x replica behind a 0.7 one gets large files too.** It asks for a file's bytes once, when it hears of the file, so
+  a 0.7 replica tells it of a file only when the file is here, and has every chunk at hand while the file is being put
+  in place. A 0.7 replica is told at once and asks again by itself (`again` in `pvm-sync-index`, which 0.6.x ignores).
 
 **Data and safety**
 

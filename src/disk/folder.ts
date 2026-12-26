@@ -661,7 +661,10 @@ export class SyncFolder {
   receive(records: Parameters<Replica["receiveRecords"]>[0], stubs: Parameters<Replica["receiveStubs"]>[0] = []): Promise<number> {
     return this.exclusive(async () => {
       const n = this.replica.receiveRecords(records) + this.replica.receiveStubs(stubs);
-      if (n) await this.persistNow();
+      if (n) {
+        this.unapplied = true;
+        await this.persistNow();
+      }
       return n;
     });
   }
@@ -675,7 +678,9 @@ export class SyncFolder {
    * 0.7: it ends when the large files it asked for are in place too, but other passes run meanwhile; `wait: false` ends
    * with the pass itself (each large file is put in place by a pass of its own, and `finish` waits for them). */
   async sync(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean; wait?: boolean } = {}): Promise<SyncReport> {
-    const report = await this.exclusive(() => this.syncNow(o));
+    const report = await this.exclusive(() => this.syncNow(o).finally(() => {
+      this.unapplied = false; // brought, on its way, or not to be had now
+    }));
     return o.wait === false ? report : this.finish(report);
   }
 
@@ -1588,10 +1593,21 @@ export class SyncFolder {
     }
   }
 
-  /** Whether a chunk this replica lacks is about to be here: part of a large file on its way. */
+  /** Files (their SHA-256, hex) this replica knows of and is bringing now: large ones on their way, and after records
+   * came in, whatever the pass that follows has to write. */
+  coming(): Set<string> {
+    const out = new Set<string>();
+    for (const d of this.downloads.values()) if (!d.done && !d.stopped) out.add(d.want);
+    if (this.unapplied) for (const [p, v] of this.replica.view()) if (v.type === "file" && v.sha256 && !this.downloads.has(p) && keyOf(v) !== keyOf(this.index.get(p))) out.add(hex(v.sha256));
+    return out;
+  }
+  /** Records came in and no pass has seen them yet. */
+  private unapplied = false;
+
+  /** Whether a chunk not found here is about to be: part of a large file on its way, or just being put in place. */
   expects(want: Uint8Array): boolean {
     const w = Buffer.from(want);
-    for (const d of this.downloads.values()) if (!d.done && !d.stopped && d.v.chunks.some((c) => w.equals(c.sha))) return true;
+    for (const d of this.downloads.values()) if (!d.stopped && d.v.chunks.some((c) => w.equals(c.sha))) return true;
     return false;
   }
 
@@ -1806,9 +1822,10 @@ export class SyncFolder {
     const entry = named({ type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) }, p, relOf(this.root, abs));
     this.index.set(p, entry);
     this.synced.set(v, entry); // in step: the next pass skips it
+    // in this order, with nothing between: whoever asks for a chunk finds it here, or finds the file still expected
+    this.notePlaces(abs, entry.chunks);
     if (come) this.downloads.delete(p);
     await this.clearParts(p);
-    this.notePlaces(abs, entry.chunks);
     report.applied.push(p);
   }
 

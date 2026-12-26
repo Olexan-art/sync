@@ -3,6 +3,8 @@
 //   pvm-sync-hello  { folder, replica, sig }  -> { replica, sig }       who is which replica (signed by the replica key,
 //                                                                        bound to the caller's device id)
 //   pvm-sync-index  { folder, have }          -> { records, stubs, more } the signed records the caller lacks, a page
+//                   (0.7: again - the caller asks again for bytes it could not get; without it, a record of a file whose
+//                   bytes are still on their way here is given only when they are here)
 //   pvm-sync-chunk  { folder, sha, now? }     -> { data } | { data: null } a chunk by SHA-256, from what is held here
 //                   (0.7: now - answer at once; without it, a chunk about to arrive here is waited for, a little)
 //   pvm-sync-poke   { folder }                -> {}                       "I have news": the callee pulls
@@ -19,7 +21,7 @@ import { decodeHeader } from "../batch.js";
 import { decodeLog, encodeItem, type LogItem } from "../disk/log.js";
 import { SyncFolder, mergeReports, type FolderMode, type FolderOptions, type SyncReport } from "../disk/folder.js";
 import { watchFolder, type FolderWatcher, type WatchOptions } from "../disk/watch.js";
-import { RIGHTS } from "../record.js";
+import { RIGHTS, decodeRecord } from "../record.js";
 import { actorKey } from "../vector.js";
 import { SyncError } from "../replica.js";
 import { principalOf } from "../state.js";
@@ -321,6 +323,7 @@ export class SyncLink {
         this.tryAt = performance.now() + this.tryMs;
         await this.seq(() => this.goOn());
       }
+      await this.pokeOwed();
       await this.folder.tidy();
     } catch (e) {
       this.o.onError?.(e);
@@ -364,7 +367,7 @@ export class SyncLink {
   /** The large files a pass left on their way: when they are here, the others are told - a member may have looked here
    * for them already, in vain. */
   private async rest(p: SyncReport): Promise<SyncReport> {
-    const r = await this.folder.finish(p);
+    const r = await this.folder.finish(p).finally(() => this.pokeOwed());
     if (!this.folder.incomplete) this.tryMs = 0;
     if (r.applied.length + r.recorded.length > p.applied.length + p.recorded.length && !this.stopped) await this.pokeAll();
     return r;
@@ -442,7 +445,7 @@ export class SyncLink {
       const have = this.folder.replica.coverage();
       for (const a of full) delete have[a];
       const digest = this.folder.replica.digests(have);
-      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have, digest, full: [...full] }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
+      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have, digest, full: [...full], again: true }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
       if (!isObj(r) || !Array.isArray(r.items)) throw new SyncError("bad_answer", "pvm-sync-index");
       const items: LogItem[] = [];
       for (const x of r.items) if (typeof x === "string") items.push(...decodeLog(unb64(x)).items);
@@ -553,18 +556,44 @@ export class SyncLink {
     // records in counter order per actor, so the other side can use them as they come (SPEC 5.0)
     const recs = this.folder.replica.records().map((r) => ({ r, rec: decodeHeader(r.proof.headerBytes), i: r.proof.leafIndex }));
     recs.sort((x, y) => x.rec.firstCounter + x.i - (y.rec.firstCounter + y.i));
+    // a replica before 0.7 asks for a file's bytes once, when it hears of the file, and not again until something else
+    // changes: told of one that is still on its way here, it could be left without it. It is told when the file is here
+    // (as a relay before 0.7 did, which said nothing while it fetched), and of what the same author wrote after it then
+    const coming = body.again === true ? new Set<string>() : this.folder.coming();
+    const held = new Set<string>();
     for (const x of recs) {
       const k = actorKey(x.rec);
       if (!past(k, x.rec.firstCounter + x.i)) continue;
+      if (held.has(k)) continue;
+      if (coming.size) {
+        const rec = decodeRecord(x.r.bytes);
+        if (rec.sha256 && coming.has(hex(rec.sha256))) {
+          held.add(k);
+          continue;
+        }
+      }
       if (!push({ kind: "record", ...x.r })) break;
     }
     if (!more)
       for (const s of this.folder.replica.stubs()) {
         const h = decodeHeader(s.proof.headerBytes);
-        if (!past(actorKey(h), h.firstCounter + s.proof.leafIndex)) continue;
+        if (held.has(actorKey(h)) || !past(actorKey(h), h.firstCounter + s.proof.leafIndex)) continue;
         if (!push({ kind: "stub", stub: s })) break;
       }
+    if (held.size) this.owed.set(dev, coming);
     return { items, more, check };
+  }
+  /** Replicas before 0.7 that were not told everything, and the files that were on their way then. */
+  private readonly owed = new Map<string, Set<string>>();
+  /** Tells them there is more, once one of those files is here (or is not coming after all). */
+  private async pokeOwed() {
+    if (!this.owed.size || this.stopped) return;
+    const coming = this.folder.coming();
+    for (const [dev, then] of [...this.owed]) {
+      if ([...then].every((x) => coming.has(x))) continue;
+      this.owed.delete(dev);
+      await this.mesh.call(dev, "pvm-sync-poke", { folder: this.folderHex }, { timeoutMs: this.o.timeoutMs ?? 30_000 }).catch(() => {});
+    }
   }
 
   async answerChunk(dev: string, body: Record<string, unknown>): Promise<unknown> {
@@ -572,17 +601,21 @@ export class SyncLink {
     if (!isHex(body.sha, 64)) throw new SyncError("bad_request");
     const sha = fromHex(body.sha as string);
     let b = await this.folder.localChunk(sha);
-    // a replica before 0.7 asks for each chunk once, in order, and tries again only when something else changes: one
-    // that got the news from here would be left without the file while its bytes are still on their way here
-    if (!b && body.now !== true && this.folder.expects(sha) && performance.now() >= (this.inVain.get(dev) ?? 0)) {
+    // a replica before 0.7 asks for each chunk once and does not come back for it (it may know of the file from another
+    // member): one that is on its way here is waited for
+    if (!b && body.now !== true && performance.now() >= (this.inVain.get(dev) ?? 0)) {
       const end = performance.now() + EXPECT_MS;
-      while (!b && !this.stopped && performance.now() < end && this.folder.expects(sha)) {
+      while (!b && !this.stopped && this.folder.expects(sha)) {
+        if (performance.now() >= end) {
+          this.inVain.set(dev, performance.now() + NO_EXPECT_MS);
+          break;
+        }
         await new Promise((r) => setTimeout(r, 100));
         b = await this.folder.localChunk(sha);
       }
-      b ??= await this.folder.localChunk(sha);
-      if (!b) this.inVain.set(dev, performance.now() + NO_EXPECT_MS);
     }
+    // put in place between the look and here: it was not found under its old name, and is under the new one
+    b ??= await this.folder.localChunk(sha);
     return { data: b ? b64(b) : null };
   }
   private readonly inVain = new Map<string, number>();
