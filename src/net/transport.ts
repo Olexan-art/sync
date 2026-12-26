@@ -3,7 +3,10 @@
 //   pvm-sync-hello  { folder, replica, sig }  -> { replica, sig }       who is which replica (signed by the replica key,
 //                                                                        bound to the caller's device id)
 //   pvm-sync-index  { folder, have }          -> { records, stubs, more } the signed records the caller lacks, a page
-//   pvm-sync-chunk  { folder, sha }           -> { data } | { data: null } a chunk by SHA-256, from what is held here
+//                   (0.7: again - the caller asks again for bytes it could not get; without it, a record of a file whose
+//                   bytes are still on their way here is given only when they are here)
+//   pvm-sync-chunk  { folder, sha, now? }     -> { data } | { data: null } a chunk by SHA-256, from what is held here
+//                   (0.7: now - answer at once; without it, a chunk about to arrive here is waited for, a little)
 //   pvm-sync-poke   { folder }                -> {}                       "I have news": the callee pulls
 // 0.5 adds one (PLAN.md 4, invitations):
 //   pvm-sync-offer  { folder, owner, mode, rights, until?, label?, limits? } -> {} | { already } | { refused }
@@ -12,13 +15,13 @@
 // Every call but the offer is answered only for a replica that has proven its key and may read the folder (SPEC 5.2,
 // readers). An offer writes nothing: the program is told (onOffer) and joins only if it calls accept().
 // The engine and the disk layer do not know about the mesh: anything with this shape works (MeshLike).
-import { createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
+import { createHash, createPublicKey, sign as edSign, verify as edVerify } from "node:crypto";
 import { fromHex, hex } from "../enc.js";
 import { decodeHeader } from "../batch.js";
 import { decodeLog, encodeItem, type LogItem } from "../disk/log.js";
-import { SyncFolder, type FolderMode, type FolderOptions, type SyncReport } from "../disk/folder.js";
+import { SyncFolder, mergeReports, type FolderMode, type FolderOptions, type SyncReport } from "../disk/folder.js";
 import { watchFolder, type FolderWatcher, type WatchOptions } from "../disk/watch.js";
-import { RIGHTS } from "../record.js";
+import { RIGHTS, decodeRecord } from "../record.js";
 import { actorKey } from "../vector.js";
 import { SyncError } from "../replica.js";
 import { principalOf } from "../state.js";
@@ -111,6 +114,31 @@ function linksOf(mesh: MeshLike): Map<string, SyncLink> {
   return links;
 }
 
+/** hromada counts 2000 messages a second from a peer (and 4000 at once) and, before 5.9, ends the connection past
+ * that: chunks are asked of one device at half that rate at most, by all folders together. */
+const CHUNKS_A_SECOND = 1000;
+const paces = new WeakMap<MeshLike, Map<string, number>>();
+async function pace(mesh: MeshLike, dev: string) {
+  let of = paces.get(mesh);
+  if (!of) {
+    of = new Map();
+    paces.set(mesh, of);
+  }
+  const now = performance.now();
+  // when the next one is due; up to a second's worth may go at once
+  const due = Math.max(of.get(dev) ?? 0, now - 1000) + 1000 / CHUNKS_A_SECOND;
+  of.set(dev, due);
+  if (due > now) await new Promise((r) => setTimeout(r, due - now));
+}
+
+/** How long a peer before 0.7 is kept waiting for a chunk that is on its way here, and how long it is not after that
+ * was in vain. */
+const EXPECT_MS = 10_000;
+const NO_EXPECT_MS = 60_000;
+/** Files no peer had whole are tried again this soon while a peer is there, then less and less often. */
+const TRY_MS = 5000;
+const TRY_MOST_MS = 5 * 60_000;
+
 function helloMessage(meshId: string, folderId: string, replica: string, dev: string): Uint8Array {
   return Buffer.concat([enc.encode("hromada-sync/1 hello\0"), enc.encode(meshId), Buffer.from([0]), Buffer.from(folderId, "hex"), Buffer.from(replica, "hex"), enc.encode(dev)]);
 }
@@ -137,9 +165,9 @@ export class SyncLink {
     this.timer.unref?.();
     // a member that arrives is pulled from at once, not at the next poll
     if (typeof mesh.onMembers === "function") this.off = mesh.onMembers(() => void this.tick());
-    if (o.watch) this.watcher = watchFolder(folder, { ...(o.onError ? { onError: o.onError } : {}), ...(typeof o.watch === "object" ? o.watch : {}), onChange: (paths) => this.syncNow(paths ? { paths } : {}) });
+    if (o.watch) this.watcher = watchFolder(folder, { ...(o.onError ? { onError: o.onError } : {}), ...(typeof o.watch === "object" ? o.watch : {}), onChange: (paths) => this.go(paths ? { paths } : {}) });
     // 0.6.6: and one whole pass at the start - what changed while nothing watched (the program was closed) is no event
-    if (this.watcher) void this.syncNow().catch((e) => this.o.onError?.(e));
+    if (this.watcher) void this.go().catch((e) => this.o.onError?.(e));
     void this.tick();
   }
 
@@ -263,6 +291,7 @@ export class SyncLink {
         const ok = await this.seq(async () => {
           const n = await this.pullFrom(d).catch(() => -1);
           if (n > 0) await this.afterPull(d, n);
+          else if (n === 0) await this.goOn();
           const met = n >= 0 && this.bound.has(d);
           // 0.6.3: and it takes what this replica has: what was recorded here while the two were apart (a laptop that
           // changed network) went to no one - and the other side may never have seen this one leave (its connection was
@@ -284,16 +313,25 @@ export class SyncLink {
       // one at a time, the interval counted from the end of a pass: a pass longer than `every` must not line up others
       if (this.o.every && !this.periodic && Date.now() - this.lastSync >= this.o.every) {
         this.periodic = true;
-        await this.syncNow().finally(() => {
+        await this.go().finally(() => {
           this.periodic = false;
           this.lastSync = Date.now();
         });
       }
+      if (this.folder.incomplete && performance.now() >= this.tryAt && this.peers().length) {
+        this.tryMs = Math.min(this.tryMs ? this.tryMs * 2 : TRY_MS, TRY_MOST_MS);
+        this.tryAt = performance.now() + this.tryMs;
+        await this.seq(() => this.goOn());
+      }
+      await this.pokeOwed();
+      await this.folder.tidy();
     } catch (e) {
       this.o.onError?.(e);
     }
   }
   private lastSync = 0;
+  private tryMs = 0;
+  private tryAt = 0;
   private periodic = false;
   private retryMs = 0;
   private retryTimer?: ReturnType<typeof setTimeout>;
@@ -307,26 +345,62 @@ export class SyncLink {
     this.retryTimer.unref?.();
   }
 
-  /** Scans the folder, tells the peers, takes what they have, applies it. */
-  syncNow(o: { paths?: readonly string[]; confirmMass?: boolean } = {}): Promise<SyncReport> {
+  /** Scans the folder, tells the peers, takes what they have, applies it. 0.7: ends when large files are in place
+   * too; what else changes meanwhile does not wait for them. */
+  async syncNow(o: { paths?: readonly string[]; confirmMass?: boolean } = {}): Promise<SyncReport> {
+    return this.rest(await this.pass(o));
+  }
+
+  private pass(o: { paths?: readonly string[]; confirmMass?: boolean }): Promise<SyncReport> {
     return this.seq(async () => {
       this.lastSync = Date.now();
-      const first = await this.folder.sync(o);
+      const first = await this.folder.sync({ ...o, wait: false });
       for (const dev of this.mesh.members().map((m) => m.dev)) await this.pullFrom(dev).catch(() => undefined);
       // the second pass applies what the pulls brought; the disk was just looked at - no second scan (a file made since
       // then is never written over: materialize looks before it puts one in place)
-      const second = await this.folder.sync({ ...o, paths: [] });
+      const second = await this.folder.sync({ ...o, paths: [], wait: false });
       if (first.recorded.length || second.recorded.length || first.expired) await this.pokeAll();
-      return merge(first, second);
+      return mergeReports(first, second);
     });
+  }
+
+  /** The large files a pass left on their way: when they are here, the others are told - a member may have looked here
+   * for them already, in vain. */
+  private async rest(p: SyncReport): Promise<SyncReport> {
+    const r = await this.folder.finish(p).finally(() => this.pokeOwed());
+    if (!this.folder.incomplete) this.tryMs = 0;
+    if (r.applied.length + r.recorded.length > p.applied.length + p.recorded.length && !this.stopped) await this.pokeAll();
+    return r;
+  }
+  /** A pass by the link itself: nothing waits for its large files. */
+  private async go(o: { paths?: readonly string[] } = {}): Promise<SyncReport> {
+    const p = await this.pass(o);
+    void this.rest(p).catch((e) => this.o.onError?.(e));
+    return p;
   }
 
   /** Something new came from `from`: apply it, and tell the other peers, so a change travels on through this replica
    * to members its author never meets. It ends: a peer that pulls nothing new pokes no one. */
   private async afterPull(from: string, n: number) {
-    if (n <= 0 || this.stopped) return;
-    await this.folder.sync().catch((e) => this.o.onError?.(e));
+    if (this.stopped) return;
+    if (n <= 0) return this.goOn();
+    try {
+      const p = await this.folder.sync({ wait: false });
+      void this.rest(p).catch((e) => this.o.onError?.(e));
+    } catch (e) {
+      this.o.onError?.(e);
+    }
     await this.pokeAll(from);
+  }
+
+  /** Nothing new to know, but a file still waits for bytes no peer had: they may be there now. */
+  private async goOn() {
+    if (this.stopped || !this.folder.incomplete) return;
+    try {
+      void this.rest(await this.folder.sync({ paths: [], wait: false })).catch((e) => this.o.onError?.(e));
+    } catch (e) {
+      this.o.onError?.(e);
+    }
   }
 
   private async pokeAll(except?: string) {
@@ -371,7 +445,7 @@ export class SyncLink {
       const have = this.folder.replica.coverage();
       for (const a of full) delete have[a];
       const digest = this.folder.replica.digests(have);
-      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have, digest, full: [...full] }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
+      const r = await this.mesh.call(dev, "pvm-sync-index", { folder: this.folderHex, have, digest, full: [...full], again: true }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
       if (!isObj(r) || !Array.isArray(r.items)) throw new SyncError("bad_answer", "pvm-sync-index");
       const items: LogItem[] = [];
       for (const x of r.items) if (typeof x === "string") items.push(...decodeLog(unb64(x)).items);
@@ -395,12 +469,22 @@ export class SyncLink {
     return total;
   }
 
-  /** A chunk from the peers, the least recently failed first; checked by the folder. */
+  /** The peer that gave the last chunk: asked first. */
+  private giver?: string;
+  /** A chunk from the peers; one whose bytes are not the chunk's gives nothing. */
   private async fetch(sha: Uint8Array): Promise<Uint8Array | undefined> {
-    for (const { dev } of this.peers()) {
+    const devs = this.peers().map((p) => p.dev);
+    if (this.giver !== undefined && devs.includes(this.giver)) devs.unshift(...devs.splice(devs.indexOf(this.giver), 1));
+    for (const dev of devs) {
+      if (this.stopped) return undefined;
       try {
-        const r = await this.mesh.call(dev, "pvm-sync-chunk", { folder: this.folderHex, sha: hex(sha) }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
-        if (isObj(r) && typeof r.data === "string") return unb64(r.data);
+        await pace(this.mesh, dev);
+        const r = await this.mesh.call(dev, "pvm-sync-chunk", { folder: this.folderHex, sha: hex(sha), now: true }, { timeoutMs: this.o.timeoutMs ?? 60_000 });
+        if (!isObj(r) || typeof r.data !== "string") continue;
+        const b = unb64(r.data);
+        if (!createHash("sha256").update(b).digest().equals(sha)) continue;
+        this.giver = dev;
+        return b;
       } catch {
         // gone or refused: the next one
       }
@@ -472,26 +556,69 @@ export class SyncLink {
     // records in counter order per actor, so the other side can use them as they come (SPEC 5.0)
     const recs = this.folder.replica.records().map((r) => ({ r, rec: decodeHeader(r.proof.headerBytes), i: r.proof.leafIndex }));
     recs.sort((x, y) => x.rec.firstCounter + x.i - (y.rec.firstCounter + y.i));
+    // a replica before 0.7 asks for a file's bytes once, when it hears of the file, and not again until something else
+    // changes: told of one that is still on its way here, it could be left without it. It is told when the file is here
+    // (as a relay before 0.7 did, which said nothing while it fetched), and of what the same author wrote after it then
+    const coming = body.again === true ? new Set<string>() : this.folder.coming();
+    const held = new Set<string>();
     for (const x of recs) {
       const k = actorKey(x.rec);
       if (!past(k, x.rec.firstCounter + x.i)) continue;
+      if (held.has(k)) continue;
+      if (coming.size) {
+        const rec = decodeRecord(x.r.bytes);
+        if (rec.sha256 && coming.has(hex(rec.sha256))) {
+          held.add(k);
+          continue;
+        }
+      }
       if (!push({ kind: "record", ...x.r })) break;
     }
     if (!more)
       for (const s of this.folder.replica.stubs()) {
         const h = decodeHeader(s.proof.headerBytes);
-        if (!past(actorKey(h), h.firstCounter + s.proof.leafIndex)) continue;
+        if (held.has(actorKey(h)) || !past(actorKey(h), h.firstCounter + s.proof.leafIndex)) continue;
         if (!push({ kind: "stub", stub: s })) break;
       }
+    if (held.size) this.owed.set(dev, coming);
     return { items, more, check };
+  }
+  /** Replicas before 0.7 that were not told everything, and the files that were on their way then. */
+  private readonly owed = new Map<string, Set<string>>();
+  /** Tells them there is more, once one of those files is here (or is not coming after all). */
+  private async pokeOwed() {
+    if (!this.owed.size || this.stopped) return;
+    const coming = this.folder.coming();
+    for (const [dev, then] of [...this.owed]) {
+      if ([...then].every((x) => coming.has(x))) continue;
+      this.owed.delete(dev);
+      await this.mesh.call(dev, "pvm-sync-poke", { folder: this.folderHex }, { timeoutMs: this.o.timeoutMs ?? 30_000 }).catch(() => {});
+    }
   }
 
   async answerChunk(dev: string, body: Record<string, unknown>): Promise<unknown> {
     if (!this.allowed(dev)) throw new SyncError("not_allowed", "this replica may not read the folder");
     if (!isHex(body.sha, 64)) throw new SyncError("bad_request");
-    const b = await this.folder.localChunk(fromHex(body.sha as string));
+    const sha = fromHex(body.sha as string);
+    let b = await this.folder.localChunk(sha);
+    // a replica before 0.7 asks for each chunk once and does not come back for it (it may know of the file from another
+    // member): one that is on its way here is waited for
+    if (!b && body.now !== true && performance.now() >= (this.inVain.get(dev) ?? 0)) {
+      const end = performance.now() + EXPECT_MS;
+      while (!b && !this.stopped && this.folder.expects(sha)) {
+        if (performance.now() >= end) {
+          this.inVain.set(dev, performance.now() + NO_EXPECT_MS);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+        b = await this.folder.localChunk(sha);
+      }
+    }
+    // put in place between the look and here: it was not found under its old name, and is under the new one
+    b ??= await this.folder.localChunk(sha);
     return { data: b ? b64(b) : null };
   }
+  private readonly inVain = new Map<string, number>();
 
   answerPoke(dev: string): unknown {
     if (this.allowed(dev)) void this.seq(async () => this.afterPull(dev, await this.pullFrom(dev).catch(() => 0)));
@@ -559,9 +686,9 @@ export function onOffer(mesh: MeshLike, fn: (offer: Offer) => void): () => void 
 
 /** Accepts an invitation: makes `path` (an existing, empty or not, folder that is not synced yet) a replica of the
  * folder offered and links it. The owner grants the rights offered when this replica first says hello. */
-export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { path: string; mode?: FolderMode; stateDir?: string; trashBurstMs?: number; hold?: (path: string) => boolean; beforeApply?: FolderOptions["beforeApply"] }): Promise<SyncLink> {
-  const { path, mode, stateDir, trashBurstMs, hold, beforeApply, ...link } = o;
-  const folder = await SyncFolder.join(path, { meshId: new TextEncoder().encode(mesh.id), folderId: fromHex(offer.folder), owner: offer.owner, mode: mode ?? offer.mode, ...(stateDir ? { stateDir } : {}), ...(trashBurstMs ? { trashBurstMs } : {}), ...(hold ? { hold } : {}), ...(beforeApply ? { beforeApply } : {}), ...(offer.limits ? { limits: offer.limits } : {}) });
+export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { path: string; mode?: FolderMode; stateDir?: string; trashBurstMs?: number; trashKeepMs?: number; hold?: (path: string) => boolean; beforeApply?: FolderOptions["beforeApply"] }): Promise<SyncLink> {
+  const { path, mode, stateDir, trashBurstMs, trashKeepMs, hold, beforeApply, ...link } = o;
+  const folder = await SyncFolder.join(path, { meshId: new TextEncoder().encode(mesh.id), folderId: fromHex(offer.folder), owner: offer.owner, mode: mode ?? offer.mode, ...(stateDir ? { stateDir } : {}), ...(trashBurstMs ? { trashBurstMs } : {}), ...(trashKeepMs !== undefined ? { trashKeepMs } : {}), ...(hold ? { hold } : {}), ...(beforeApply ? { beforeApply } : {}), ...(offer.limits ? { limits: offer.limits } : {}) });
   try {
     return new SyncLink(folder, mesh, link);
   } catch (e) {
@@ -573,9 +700,9 @@ export async function accept(mesh: MeshLike, offer: Offer, o: LinkOptions & { pa
 /** One call for a folder on a mesh (PLAN.md 15): opens the synced folder at `path`, or makes it a new folder whose owner
  * is this replica, and links it. With `id` (the folder id, hex) it only opens: a missing marker is an error, never a
  * new folder (an unmounted disk must not become an empty folder). */
-export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string; id?: string; mode?: FolderMode; stateDir?: string; confirmRoot?: boolean; trashBurstMs?: number; hold?: (path: string) => boolean; beforeApply?: FolderOptions["beforeApply"]; /** 0.6.4: for a new folder, the limits its owner sets (signed) before anyone is invited */ limits?: FolderLimits }): Promise<SyncLink> {
-  const { path, id, mode, stateDir, confirmRoot, trashBurstMs, hold, beforeApply, limits, ...link } = o;
-  const fo = { meshId: new TextEncoder().encode(mesh.id), ...(mode ? { mode } : {}), ...(stateDir ? { stateDir } : {}), ...(confirmRoot ? { confirmRoot } : {}), ...(trashBurstMs ? { trashBurstMs } : {}), ...(hold ? { hold } : {}), ...(beforeApply ? { beforeApply } : {}) };
+export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string; id?: string; mode?: FolderMode; stateDir?: string; confirmRoot?: boolean; trashBurstMs?: number; trashKeepMs?: number; hold?: (path: string) => boolean; beforeApply?: FolderOptions["beforeApply"]; /** 0.6.4: for a new folder, the limits its owner sets (signed) before anyone is invited */ limits?: FolderLimits }): Promise<SyncLink> {
+  const { path, id, mode, stateDir, confirmRoot, trashBurstMs, trashKeepMs, hold, beforeApply, limits, ...link } = o;
+  const fo = { meshId: new TextEncoder().encode(mesh.id), ...(mode ? { mode } : {}), ...(stateDir ? { stateDir } : {}), ...(confirmRoot ? { confirmRoot } : {}), ...(trashBurstMs ? { trashBurstMs } : {}), ...(trashKeepMs !== undefined ? { trashKeepMs } : {}), ...(hold ? { hold } : {}), ...(beforeApply ? { beforeApply } : {}) };
   let folder: SyncFolder;
   try {
     folder = await SyncFolder.open(path, fo);
@@ -594,10 +721,6 @@ export async function syncFolder(mesh: MeshLike, o: LinkOptions & { path: string
     await folder.close();
     throw e;
   }
-}
-
-function merge(a: SyncReport, b: SyncReport): SyncReport {
-  return { recorded: [...a.recorded, ...b.recorded], applied: [...a.applied, ...b.applied], trashed: [...a.trashed, ...b.trashed], skipped: [...a.skipped, ...b.skipped], ...(a.expired || b.expired ? { expired: [...(a.expired ?? []), ...(b.expired ?? [])] } : {}) };
 }
 
 /** Links a synced folder to a mesh: serves it to the members that may read it, and pulls from them. */

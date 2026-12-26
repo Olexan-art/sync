@@ -16,30 +16,67 @@ The third library of the family: [hromada](https://github.com/Olexan-art/hromada
 be **a library**: a few lines put a synced folder into your own Node
 service, and `explain()` (stage 0.7) will say why every decision was made.
 
+## Start
+
+Two machines in one program, to try it: the laptop shares a folder, the NAS keeps a copy. On real machines each runs its
+own half, and the invite goes from one to the other as text.
+
+```sh
+npm install @hromada/sync hromada
+```
+
+```js
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createMesh, joinMesh } from "hromada/mesh";
+import { accept, onOffer, syncFolder } from "@hromada/sync";
+
+const home = mkdtempSync("sync-demo-"); // on real machines: your own paths
+for (const d of ["laptop", "nas"]) mkdirSync(`${home}/${d}`);
+
+// the mesh: the laptop makes it, the NAS joins with an invite
+const laptop = await createMesh({ dir: `${home}/laptop-mesh`, name: "laptop" });
+const nas = await joinMesh(laptop.createInvite(), { dir: `${home}/nas-mesh`, name: "nas" });
+
+// on the NAS: take the invitation from the laptop
+let copy;
+onOffer(nas, async (offer) => {
+  if (offer.fromName === "laptop") copy = await accept(nas, offer, { path: `${home}/nas` });
+});
+
+// on the laptop: share the folder - "receive" is a copy, reading only; "both" would sync both ways
+writeFileSync(`${home}/laptop/notes.md`, "hello");
+const docs = await syncFolder(laptop, { path: `${home}/laptop`, with: { nas: "receive" }, watch: true });
+
+while (!existsSync(`${home}/nas/notes.md`)) await new Promise((r) => setTimeout(r, 100));
+console.log("the NAS has notes.md");
+await docs.close();
+await copy.close();
+await laptop.stop();
+await nas.stop();
+```
+
 ## Status
 
-Version 0.6: real folders kept in step between the members of a hromada mesh, with the modes `both`, `send` and
+Version 0.7: real folders kept in step between the members of a hromada mesh, with the modes `both`, `send` and
 `receive`, invitations, guests with `until`, a watcher and folders of 100 000 files. A CLI, `status` and `explain`
 come next
 ([PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md)); before 1.0 the API may change.
 
-## New in 0.6.5 and 0.6.6
+## New in 0.7
 
-- **No file lost** to a name the scan had not seen yet (a file made while the network's version was on its way, a
-  Windows 8.3 name), to a name in another Unicode form (zips from macOS), or to a damaged or missing record log.
-- **One file held by another program no longer stops the pass**; the watcher tries it again by itself.
-- **`until` ends writing too**: an owner revokes a guest whose time is over.
-- **A watched folder starts with a whole pass**; a crash keeps its trash items; a lock left by an earlier boot no longer
-  holds the folder (0.6.6).
-- **2-4 times faster passes** (10 000 files: an unchanged rescan 0.62 -> 0.26 s, `syncNow()` 1.2 -> 0.26 s).
+- **Large files come many times faster over a far link**: 20 MB over a 100 ms round trip in 1.9 s (it was 33 s).
+- **A small edit does not wait for a large file** on its way (0.5 s, it was 31.6 s in the same measurement).
+- **After a break a large file goes on** from what has come, checked chunk by chunk, after a restart too.
+- **The trash is cleaned after 30 days** (`trashKeepMs`).
+- **No line of `.hromada-ignore` can stop the program**, and the replica key is readable by its user only.
 
-The format and the wire are unchanged. Everything in [CHANGELOG.md](https://github.com/Olexan-art/sync/blob/main/CHANGELOG.md).
+It works with 0.6.x replicas both ways. Everything in [CHANGELOG.md](https://github.com/Olexan-art/sync/blob/main/CHANGELOG.md).
 
 ## What the engine guarantees
 
 - **Order does not matter.** The state of a folder is a pure function of the set of records a machine holds: every
   replica with the same records sees the same folder, whatever order they arrived in.
-- **No accepted version is lost** (until the trash's retention policy removes old ones, stage 0.3). Two edits at once keep both - the winner at the path, the other as
+- **No accepted version is lost** (a replaced or deleted file stays in the trash for 30 days). Two edits at once keep both - the winner at the path, the other as
   `name.sync-conflict-<time>-<id>.ext`, the same name on every machine. An edit beats a delete; a folder beats a file.
 - **Signed and checked.** Every record is signed by its author (ed25519) in batches whose RFC 9162 Merkle root is
   signed together with the mesh and folder ids; a relay can delay records but not forge them.
@@ -50,7 +87,7 @@ The format and the wire are unchanged. Everything in [CHANGELOG.md](https://gith
 
 ## How it was tested
 
-- 158 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
+- 195 tests: format golden vectors (Certificate Transparency Merkle roots, the RFC 8032 ed25519 vector), canonical
   encoding, every record rule, conflicts, access, epochs, snapshots, the examples.
 - **A simulation fuzz**: worlds of 3-5 replicas taking random edits, deletes, partial out-of-order delivery, restarts
   from snapshots, restores from old backups, VM clones and revocations; then the network heals and every world must
@@ -64,6 +101,8 @@ The format and the wire are unchanged. Everything in [CHANGELOG.md](https://gith
 - **Modes and invitations** (0.5): `receive` and `send` on real folders, `override` and `revert`; an offer nobody
   accepted, a device that knows the folder id but was not invited, a guest past `until`, `with` limiting whom a
   replica serves - each guard checked the same way.
+- **Large files** (0.7): random worlds of edits on both sides, broken transfers, restarts and damaged parts end the
+  same with nothing written lost (440 worlds clean); runs against the published 0.6.6 in both directions.
 - **Large folders** (0.6): `bench/scale.ts` and `bench/heap.ts` measure them; the state updated in place is checked
   against computing it whole in every fuzz world (`SYNC_CHECK_STATE`).
 
@@ -77,7 +116,7 @@ The format and the wire are unchanged. Everything in [CHANGELOG.md](https://gith
 | memory | ~4.2 KB per file (~420 MB for 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 158 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
+npm ci && npm run build && npm test             # 195 tests: unit, disk with injected faults, mesh, 120 engine worlds, 6 disk worlds
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 ```
 
@@ -98,23 +137,23 @@ FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # more
 | [09-publish-send.mjs](examples/09-publish-send.mjs) | A site published to two servers: the publisher in `send` mode, the servers in `receive`; a hotfix on a server steps aside as a local copy when the next version comes |
 | [10-guest-until.mjs](examples/10-guest-until.mjs) | A guest invited with `until`: it reads until then, gets nothing new after, and keeps what it copied |
 
+The engine alone, without a disk or a network - two machines and the records they exchange:
+
 ```js
-import { Replica, replicaKey, RIGHTS } from "@hromada/sync";
-const home = new Replica({ meshId, folderId, owner, key: replicaKey() });
-home.write("notes.md", { type: "file", size, mtime, sha256, chunks });
+import { createHash, randomBytes } from "node:crypto";
+import { hex, Replica, replicaKey, RIGHTS } from "@hromada/sync";
+
+const homeKey = replicaKey(), workKey = replicaKey();
+const folder = { meshId: randomBytes(32), folderId: randomBytes(16), owner: hex(homeKey.replicaId) };
+const home = new Replica({ ...folder, key: homeKey });
+const work = new Replica({ ...folder, key: workKey });
+home.grant(work.principal, RIGHTS.read | RIGHTS.write);
+
+const bytes = Buffer.from("hello"), sha = createHash("sha256").update(bytes).digest();
+home.write("notes.md", { type: "file", size: bytes.length, mtime: Date.now(), sha256: sha, chunks: [{ len: bytes.length, sha }] });
 home.flush();                                   // signed batches to send
 work.receiveRecords(home.records());            // verified and merged, in any order
-work.view();                                    // Map path -> entry, the same on every machine
-```
-
-Over a mesh, a real folder on each machine - the owner names who gets it, the others accept:
-
-```js
-import { syncFolder, onOffer, accept } from "@hromada/sync";
-// on the laptop: share ~/docs with the NAS (a copy, reading only) and the pc (both ways)
-const docs = await syncFolder(mesh, { path: "/home/me/docs", with: { nas: "receive", pc: "both" }, every: 5000 });
-// on the NAS: take the invitation from the laptop
-onOffer(mesh, async (offer) => { if (offer.fromName === "laptop") await accept(mesh, offer, { path: "/volume1/docs" }); });
+console.log([...work.view().keys()]);           // [ "notes.md" ], the same on every machine
 ```
 
 ## Documents

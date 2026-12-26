@@ -6,32 +6,98 @@ import { PART_SUFFIX, STATE_DIR, TRASH_DIR, reserved } from "./paths.js";
 export const BUILT_IN = [`/${STATE_DIR}/`, `/${TRASH_DIR}/`, `*${PART_SUFFIX}`, ".DS_Store", "Thumbs.db", "desktop.ini"];
 
 interface Rule {
-  re: RegExp;
+  match: (path: string) => boolean;
   negate: boolean;
   dirOnly: boolean;
 }
 
-function globToRe(pattern: string, anchored: boolean): RegExp {
-  // "**/" said twice in a row says it once (and a row of them would take the matcher exponential time)
+// 0.7: a pattern is matched in time that grows with its length times the path's length, whatever it is. Before, every
+// pattern was a regular expression, and one with several "*" (*a*a*a*a*a*b) against a long name took seconds, or
+// for ever - in a file that is synced to everyone. A pattern with one wildcard still is a regular expression (it has
+// nowhere to go back to); the others walk the path once, holding every place of the pattern the path may be at.
+type Token =
+  | { t: "is"; c: string } // this very character
+  | { t: "one" } // "?": one character, not "/"
+  | { t: "some" } // "*": any number of them
+  | { t: "any" } // "**": anything
+  | { t: "dirs" } // "**/": any folders, or none - steps into "in", or over it
+  | { t: "in" }; // ... in those folders, until a "/"
+
+function tokens(pattern: string): Token[] {
+  // "**/" said twice in a row says it once
   const glob = pattern.replace(/(?:\*\*\/){2,}/g, "**/");
-  let re = "";
+  const out: Token[] = [];
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i]!;
-    if (c === "*") {
-      if (glob[i + 1] === "*") {
-        // "**/" any folders, "**" anything
-        if (glob[i + 2] === "/") {
-          re += "(?:.*/)?";
-          i += 2;
-        } else {
-          re += ".*";
-          i++;
-        }
-      } else re += "[^/]*";
-    } else if (c === "?") re += "[^/]";
-    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    if (c === "*" && glob[i + 1] === "*") {
+      if (glob[i + 2] === "/") {
+        out.push({ t: "dirs" }, { t: "in" });
+        i += 2;
+      } else {
+        out.push({ t: "any" });
+        i++;
+      }
+    } else out.push(c === "*" ? { t: "some" } : c === "?" ? { t: "one" } : { t: "is", c });
   }
-  return new RegExp(anchored ? `^${re}$` : `(?:^|/)${re}$`);
+  return out;
+}
+
+/** "**" does not go over a line break (as "." in a regular expression, which it was). */
+const lineBreak = (c: string) => c === "\n" || c === "\r" || c === "\u2028" || c === "\u2029";
+
+/** Whether a whole path matches a pattern: from its start, or (not anchored) from after any "/". */
+export function globMatcher(pattern: string, anchored: boolean): (path: string) => boolean {
+  const ts = tokens(pattern);
+  const wild = ts.filter((x) => x.t === "some" || x.t === "any" || x.t === "dirs");
+  if (!wild.length || (wild.length === 1 && (anchored || wild[0]!.t === "some"))) {
+    const re = ts.map((x) => (x.t === "is" ? x.c.replace(/[.+^$|{}()[\]\\*?]/g, "\\$&") : x.t === "one" ? "[^/]" : x.t === "some" ? "[^/]*" : x.t === "any" ? ".*" : x.t === "dirs" ? "(?:.*/)?" : "")).join("");
+    const r = new RegExp(anchored ? `^${re}$` : `(?:^|/)${re}$`);
+    return (path) => r.test(path);
+  }
+  const n = ts.length;
+  const least = ts.filter((x) => x.t === "is" || x.t === "one").length;
+  // the longest run of plain characters has to be in the path as it is: most paths are told apart by that
+  const runs = ts.map((x) => (x.t === "is" ? x.c : "\0*")).join("").split(/(?:\0\*)+/);
+  const run = runs.reduce((x, y) => (y.length > x.length ? y : x));
+  const end = runs[runs.length - 1]!;
+  return (path) => {
+    if (path.length < least || !path.includes(run) || !path.endsWith(end)) return false;
+    // at[k]: the path so far may be matched by the first k tokens
+    let at = new Uint8Array(n + 1);
+    let next = new Uint8Array(n + 1);
+    // the tokens that may match nothing are stepped over
+    const over = (s: Uint8Array) => {
+      let some = false;
+      for (let k = 0; k <= n; k++) {
+        if (!s[k]) continue;
+        some = true;
+        const t = ts[k]?.t;
+        if (t === "some" || t === "any") s[k + 1] = 1;
+        else if (t === "dirs") s[k + 1] = s[k + 2] = 1;
+      }
+      return some;
+    };
+    at[0] = 1;
+    over(at);
+    for (let i = 0; i < path.length; i++) {
+      const c = path[i]!;
+      next.fill(0);
+      for (let k = 0; k < n; k++) {
+        if (!at[k]) continue;
+        const x = ts[k]!;
+        if (x.t === "is" ? x.c === c : x.t === "one" && c !== "/") next[k + 1] = 1;
+        else if (x.t === "some" ? c !== "/" : x.t === "any" && !lineBreak(c)) next[k] = 1;
+        else if (x.t === "in") {
+          if (!lineBreak(c)) next[k] = 1;
+          if (c === "/") next[k + 1] = 1;
+        }
+      }
+      if (!anchored && c === "/") next[0] = 1;
+      if (!over(next) && anchored) return false;
+      [at, next] = [next, at];
+    }
+    return at[n] === 1;
+  };
 }
 
 export class Ignore {
@@ -53,7 +119,7 @@ export class Ignore {
     const anchored = l.startsWith("/") || l.includes("/");
     if (l.startsWith("/")) l = l.slice(1);
     if (!l) return;
-    this.rules.push({ re: globToRe(l, anchored), negate, dirOnly });
+    this.rules.push({ match: globMatcher(l, anchored), negate, dirOnly });
   }
   /** Whether `path` (or a folder above it) is ignored. */
   ignored(path: string, isDir: boolean): boolean {
@@ -64,7 +130,7 @@ export class Ignore {
   }
   private match(path: string, isDir: boolean): boolean {
     let hit = false;
-    for (const r of this.rules) if ((!r.dirOnly || isDir) && r.re.test(path)) hit = !r.negate;
+    for (const r of this.rules) if ((!r.dirOnly || isDir) && r.match(path)) hit = !r.negate;
     return hit;
   }
 }
