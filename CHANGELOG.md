@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.1 - 2026-12-27
+
+The code and the protocol are the same as in 0.7.0.
+
+- npm shows the English README: the Ukrainian one is now `docs/README.uk.md`. npm puts every `README*` of the root into the
+  package and had picked the wrong one. Links in the README work on npm too. A test holds both.
+
 ## 0.7.0 - 2026-12-26
 
 Works with 0.6.x replicas both ways; the format and the stored files are the same. Measurements:
