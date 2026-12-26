@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.7.2 - 2026-12-27
+
+- **A file made just after a watched link starts is not left behind on macOS.** macOS begins to report changes a moment
+  after the watcher is up, and a change made in that moment waited for the next one or for the next full scan. One full
+  scan now runs 2 s after the start (`watch: { settleMs }`; 0 switches it off). On Linux and Windows nothing changes.
+
 ## 0.7.1 - 2026-12-27
 
 The code and the protocol are the same as in 0.7.0.

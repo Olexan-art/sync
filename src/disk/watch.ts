@@ -11,7 +11,9 @@
 //     and says why;
 //   - 0.6.5: a batch whose pass failed, and a file that could not be read just then (another program holds it), is not
 //     forgotten: it is tried again, less and less often. Only a pass the folder itself paused (a mass change, a disk not
-//     there) waits for the next event or for the person.
+//     there) waits for the next event or for the person;
+//   - 0.7.2: macOS starts to report changes a moment after fs.watch returns, and a change made in that moment is never
+//     named: one full scan `settleMs` after the start finds it.
 import { watch as fsWatch } from "node:fs";
 import { normalizePath, type SyncFolder, type SyncReport } from "./folder.js";
 import { SyncError } from "../replica.js";
@@ -23,6 +25,9 @@ export interface WatchOptions {
   maxWaitMs?: number;
   /** Without a working watcher: a full scan this often (ms, default 60000). */
   fallbackMs?: number;
+  /** One full scan this long after the watcher starts, for what changed before the system began to report (ms; default
+   * 2000 on macOS; 0, no such scan, elsewhere: there the reports begin at once). */
+  settleMs?: number;
   /** Over this many paths in one batch: a full scan instead (default 5000). */
   maxPaths?: number;
   /** What a batch does (default: `folder.sync({ paths })`; a link passes its own syncNow). `paths` undefined: a full
@@ -46,12 +51,14 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
   const maxWaitMs = o.maxWaitMs ?? 10_000;
   const fallbackMs = o.fallbackMs ?? 60_000;
   const maxPaths = o.maxPaths ?? 5000;
+  const settleMs = o.settleMs ?? (process.platform === "darwin" ? 2000 : 0);
   const onChange = o.onChange ?? ((paths) => folder.sync(paths ? { paths } : {}));
   const pending = new Set<string>();
   let all = false;
   let first = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let fallback: ReturnType<typeof setInterval> | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<unknown> = Promise.resolve();
   let closed = false;
   let busy = false;
@@ -120,6 +127,7 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
       // already gone
     }
     w = undefined;
+    if (settle) clearTimeout(settle); // the timed full scan does its work
     state.watching = false;
     const code = (e as NodeJS.ErrnoException)?.code ?? "error";
     const why =
@@ -143,6 +151,14 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     w = (o.watch ?? fsWatch)(folder.root, { recursive: true, persistent: false }, (_type, name) => event(name));
     w.on("error", degrade); // later too: a new subfolder can use up the last watch
     state.watching = true;
+    if (settleMs > 0) {
+      settle = setTimeout(() => {
+        if (closed) return;
+        all = true;
+        schedule(); // with whatever events wait already: one pass
+      }, settleMs);
+      settle.unref?.();
+    }
   } catch (e) {
     degrade(e);
   }
@@ -154,6 +170,7 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     async close() {
       closed = true;
       if (timer) clearTimeout(timer);
+      if (settle) clearTimeout(settle);
       if (fallback) clearInterval(fallback);
       try {
         w?.close();

@@ -1,6 +1,7 @@
 // 0.6: the watcher - it says which paths changed; the pass is sync({ paths }).
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
+import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import * as fsp from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -49,13 +50,64 @@ test("0.6 watch: a new file in new folders is recorded without asking", async ()
   await f.close();
 });
 
+test("0.7.2 watch: a change the system did not report yet at the start is found by one full scan soon after", async () => {
+  const d = await tmp();
+  const f = await SyncFolder.create(d, { meshId });
+  await f.sync();
+  const batches: (string[] | undefined)[] = [];
+  const { watch } = fakeWatch(); // reports nothing, as macOS in its first moment
+  const w = watchFolder(f, { debounceMs: 50, settleMs: 200, watch, onChange: (p) => (batches.push(p), f.sync(p ? { paths: p } : {})) });
+  await fsp.writeFile(join(d, "early.md"), "e");
+  await until("the early file recorded", () => f.replica.view().has("early.md"));
+  await sleep(500);
+  assert.deepEqual(batches, [undefined], "one full scan, and no more of them");
+  await w.close();
+  await f.close();
+});
+
+test("0.7.2 watch: closed before that scan, or broken before it: it does not come", async () => {
+  const d = await tmp();
+  const f = await SyncFolder.create(d, { meshId });
+  let passes = 0;
+  const early = watchFolder(f, { debounceMs: 20, settleMs: 100, watch: fakeWatch().watch, onChange: async () => void passes++ });
+  await early.close();
+  // closed between the scan's turn and its pass
+  const between = watchFolder(f, { debounceMs: 300, settleMs: 20, watch: fakeWatch().watch, onChange: async () => void passes++ });
+  await sleep(100);
+  await between.close();
+  await f.close();
+  await sleep(500);
+  assert.equal(passes, 0);
+  const g = await SyncFolder.create(await tmp(), { meshId });
+  const { watch, ctl } = fakeWatch();
+  const broken = watchFolder(g, { debounceMs: 20, settleMs: 200, fallbackMs: 60_000, watch, onError: () => {}, onChange: async () => void passes++ });
+  ctl.w!.emit("error", new Error("gone"));
+  await sleep(500);
+  assert.equal(passes, 1, "the scan of the fallback only");
+  await broken.close();
+  await g.close();
+});
+
+test("0.7.2 watch: a program that only watches is not kept running by the scan to come", async () => {
+  const code = `import { mkdtempSync } from "node:fs"; import { watchFolder } from ${JSON.stringify(new URL("../src/disk/watch.ts", import.meta.url).href)};
+    watchFolder({ root: mkdtempSync(${JSON.stringify(join(tmpdir(), "hsync-watch-"))}), isOwnPath: () => false, indexed: () => undefined }, { settleMs: 60_000, onChange: async () => {} }); console.log("watching");`;
+  const p = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { stdio: ["ignore", "pipe", "inherit"] });
+  let out = "";
+  p.stdout.on("data", (b) => (out += b));
+  const kill = setTimeout(() => p.kill(), 20_000);
+  const exit = await new Promise((ok) => p.on("close", ok));
+  clearTimeout(kill);
+  assert.equal(exit, 0);
+  assert.match(out, /watching/);
+});
+
 test("0.6 watch: sync's own paths never start a pass; a burst is one pass", async () => {
   const d = await tmp();
   const f = await SyncFolder.create(d, { meshId });
   await f.sync();
   const batches: (string[] | undefined)[] = [];
   const { watch, ctl } = fakeWatch();
-  const w = watchFolder(f, { debounceMs: 100, watch, onChange: async (p) => void batches.push(p) });
+  const w = watchFolder(f, { debounceMs: 100, settleMs: 0, watch, onChange: async (p) => void batches.push(p) });
   for (const n of [".hromada/records.log", ".hromada-trash/2026-11-30/x.md", "notes/.abc.hromada.part", ".HROMADA/key"]) ctl.listener!("change", n);
   await sleep(300);
   assert.equal(batches.length, 0, "the pass's own writes are dropped before the debounce");
