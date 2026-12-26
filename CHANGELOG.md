@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.2 - 2026-12-27
+
+- **A change made while a watcher starts or stops is not left behind on macOS.** There all watchers of a process share one
+  stream of events, made anew each time one of them starts or stops, and a change made in the milliseconds before was
+  never named: it waited for the next change or the next full scan. Now each start and stop is followed by one full scan
+  of every watched folder, 2 s later (`watch: { settleMs }`; 0 switches it off). On Linux and Windows nothing changes.
+
 ## 0.7.1 - 2026-12-27
 
 The code and the protocol are the same as in 0.7.0.

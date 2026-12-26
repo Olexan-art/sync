@@ -11,7 +11,10 @@
 //     and says why;
 //   - 0.6.5: a batch whose pass failed, and a file that could not be read just then (another program holds it), is not
 //     forgotten: it is tried again, less and less often. Only a pass the folder itself paused (a mass change, a disk not
-//     there) waits for the next event or for the person.
+//     there) waits for the next event or for the person;
+//   - 0.7.2: on macOS all watchers of a process share one stream of events, made anew each time one of them starts or
+//     stops; a change made just then is never named. So each start and stop is followed, `settleMs` later, by one full
+//     scan of every folder that is watched here.
 import { watch as fsWatch } from "node:fs";
 import { normalizePath, type SyncFolder, type SyncReport } from "./folder.js";
 import { SyncError } from "../replica.js";
@@ -23,6 +26,9 @@ export interface WatchOptions {
   maxWaitMs?: number;
   /** Without a working watcher: a full scan this often (ms, default 60000). */
   fallbackMs?: number;
+  /** One full scan this long after this watcher starts, or another one in the process starts or stops, for a change the
+   * system did not name just then (ms; default 2000 on macOS; 0, no such scan, elsewhere). */
+  settleMs?: number;
   /** Over this many paths in one batch: a full scan instead (default 5000). */
   maxPaths?: number;
   /** What a batch does (default: `folder.sync({ paths })`; a link passes its own syncNow). `paths` undefined: a full
@@ -40,18 +46,23 @@ export interface FolderWatcher {
   close(): Promise<void>;
 }
 
+/** What each running watcher does when one of them starts or stops. */
+const live = new Set<() => void>();
+
 /** Watches a synced folder and runs a pass for what changed. */
 export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWatcher {
   const debounceMs = o.debounceMs ?? 1000;
   const maxWaitMs = o.maxWaitMs ?? 10_000;
   const fallbackMs = o.fallbackMs ?? 60_000;
   const maxPaths = o.maxPaths ?? 5000;
+  const settleMs = o.settleMs ?? (process.platform === "darwin" ? 2000 : 0);
   const onChange = o.onChange ?? ((paths) => folder.sync(paths ? { paths } : {}));
   const pending = new Set<string>();
   let all = false;
   let first = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let fallback: ReturnType<typeof setInterval> | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
   let running: Promise<unknown> = Promise.resolve();
   let closed = false;
   let busy = false;
@@ -112,6 +123,22 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     else pending.add(p);
     schedule();
   };
+  /** One scan `settleMs` from now; asked again before it came, it is still one. */
+  const settleSoon = () => {
+    if (settle) clearTimeout(settle);
+    settle = setTimeout(() => {
+      settle = undefined;
+      if (closed) return;
+      all = true;
+      schedule(); // with whatever events wait already: one pass
+    }, settleMs);
+    settle.unref?.();
+  };
+  const leave = () => {
+    if (settle) clearTimeout(settle);
+    settle = undefined;
+    live.delete(settleSoon);
+  };
   const degrade = (e: unknown) => {
     if (closed || fallback) return;
     try {
@@ -120,6 +147,8 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
       // already gone
     }
     w = undefined;
+    leave(); // the timed full scan does its work
+    for (const f of live) f();
     state.watching = false;
     const code = (e as NodeJS.ErrnoException)?.code ?? "error";
     const why =
@@ -143,6 +172,8 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     w = (o.watch ?? fsWatch)(folder.root, { recursive: true, persistent: false }, (_type, name) => event(name));
     w.on("error", degrade); // later too: a new subfolder can use up the last watch
     state.watching = true;
+    if (settleMs > 0) live.add(settleSoon);
+    for (const f of live) f();
   } catch (e) {
     degrade(e);
   }
@@ -154,12 +185,15 @@ export function watchFolder(folder: SyncFolder, o: WatchOptions = {}): FolderWat
     async close() {
       closed = true;
       if (timer) clearTimeout(timer);
+      leave();
       if (fallback) clearInterval(fallback);
       try {
         w?.close();
       } catch {
         // already gone
       }
+      if (w) for (const f of live) f();
+      w = undefined;
       await running;
     },
   };
