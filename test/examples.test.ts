@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const root = join(import.meta.dirname, ".."), built = existsSync(join(root, "dist", "index.js"));
@@ -25,5 +25,28 @@ for (const [file, res] of Object.entries(expect)) {
   test(`examples/${file} runs and prints what it promises`, { skip: built ? false : "npm run build first" }, async () => {
     const out = await run(file);
     for (const re of res) assert.match(out, re);
+  });
+}
+
+// The code in the READMEs is copied more than any example: every js block is a whole program, run from a folder of its
+// own as someone who just copied it would.
+const promised: Record<string, RegExp[]> = {
+  "README.md": [/the NAS has notes\.md/, /\[ 'notes\.md' \]/],
+  "README.uk.md": [/на NAS є notes\.md/, /\[ 'notes\.md' \]/],
+};
+for (const [file, res] of Object.entries(promised)) {
+  test(`${file}: the code in it runs as it stands`, { skip: built ? false : "npm run build first" }, async () => {
+    const blocks = [...readFileSync(join(root, file), "utf8").matchAll(/```js\r?\n([\s\S]*?)```/g)].map((m) => m[1]!);
+    assert.equal(blocks.length, res.length);
+    const dir = mkdtempSync(join(root, ".readme-")); // inside the package: "@hromada/sync" is found by its own name
+    try {
+      for (const [i, code] of blocks.entries()) {
+        writeFileSync(join(dir, "copied.mjs"), code);
+        const out = await new Promise<string>((ok, fail) => execFile(process.execPath, ["copied.mjs"], { cwd: dir, timeout: 60_000 }, (e, o, err) => (e ? fail(new Error(`${file}, block ${i + 1}: ${e.message}\n${err}`)) : ok(o))));
+        assert.match(out, res[i]!);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+    }
   });
 }

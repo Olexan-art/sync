@@ -1,5 +1,40 @@
 # Changelog
 
+## 0.7.0 - 2026-12-26
+
+Works with 0.6.x replicas both ways; the format and the stored files are the same. Measurements:
+`bench/transfer.ts`, two replicas over a real mesh in one process with a delay put on every call.
+
+**Large files**
+
+- **Several chunks at once** instead of one per round trip: 20 MB over a 100 ms round trip in 1.9 s (it was 33 s). How
+  many follows the line: more while answers come quickly, fewer when they do not, 32 at most.
+- **A small edit no longer waits for a large file** (1 MB or more to fetch): it comes beside the passes, and a small edit
+  made meanwhile arrived in 0.5 s (31.6 s). `sync()` and `syncNow()` still end when the large files are in place;
+  `sync({ wait: false })` ends with the pass, and `finish(report)` waits for the rest.
+- **After a break a large file goes on from what has come**, after a restart too. What the part holds is read and
+  checked chunk by chunk first, and the SHA-256 of the whole file decides at the end. A file that changed meanwhile
+  takes from the part what the two versions share. A link goes on by itself when a peer is there again.
+
+**Data and safety**
+
+- **The trash is cleaned**, as promised and never done: what is older than 30 days (`trashKeepMs`; `Infinity` keeps
+  everything) is deleted by the passes and by a link between them, at the second look that finds it old, a day or more
+  after the first. Only files the trash list names, still inside the trash with no link on the way; a clock set
+  wrong for a while deletes nothing.
+- **One line in `.hromada-ignore` could stop the program for good** (`*a*a*a*a*a*b` against a long name) - and the
+  file is synced to everyone. Patterns mean exactly what they meant, and none takes long.
+- **The replica key is readable by its user only** (0600, a state folder made by sync 0700); a key written by an earlier
+  version is tightened when the folder opens. Windows is as before.
+- **A file made at the very moment the network's version is put in its place** is never written over (the look and the
+  rename were two steps).
+- In `receive` mode a local edit steps aside only when the network's file is here, and a file whose bytes could not be
+  had after that comes with a later pass (it did not).
+- A chunk with wrong bytes from one peer is asked of the next one.
+- Options given to two folders as one object are no longer shared between them (a link's `fetch` was).
+
+**Docs**: the first example in the README runs as it stands, and the tests run it. recpack 1.14.0.
+
 ## 0.6.6 - 2026-12-17
 
 What 0.6.5's review left, each with a test that fails on 0.6.5. Nothing on the wire or in the format changes.

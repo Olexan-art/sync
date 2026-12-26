@@ -5,7 +5,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { uptime } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Stats } from "node:fs";
 import { cdcCut } from "@hromada/recpack/archive";
 import { fromHex, hex, key32, internHex } from "../enc.js";
@@ -19,6 +19,8 @@ import { Ignore, ownPath } from "./ignore.js";
 import { appendLog, encodeItem, readLog, type LogItem } from "./log.js";
 import { PART_SUFFIX, STATE_DIR, TRASH_DIR, cannotCreate, caseKey, parents, reserved } from "./paths.js";
 import { signLimits, verifyLimits, type FolderLimits, type SignedLimits } from "./limits.js";
+import { SteadyClock, TRASH_KEEP_MS, inTrash, removeFromTrash, tooOld, type TrashItem } from "./trash.js";
+import { Window } from "./window.js";
 
 /** Chunk sizes: 16 / 64 / 256 KiB around content-defined cuts (recpack's FastCDC), as hromada's drop. */
 export const CHUNKING = { min: 16 * 1024, avg: 64 * 1024, max: 256 * 1024 };
@@ -66,6 +68,9 @@ export interface FolderOptions {
    * path keeps only that first version: the in-between ones of someone typing on another computer are not kept. Off by
    * default (0): every replaced version is kept, as the guarantee says; an editor app may turn it on (60 000). */
   trashBurstMs?: number;
+  /** 0.7: how long a replaced or deleted file stays in the trash (ms, default 30 days), before a cleaning deletes it;
+   * `Infinity` keeps everything. */
+  trashKeepMs?: number;
   /**
    * 0.6.2: paths held for now - an app that keeps a file in step another way for a while (two editors joined live) holds
    * it: a held path's local changes are not recorded and the network's versions are not written to it; both wait in
@@ -122,13 +127,27 @@ export interface Marker {
   /** 0.6.4: the limits the genesis owner signed for the folder. */
   limits?: SignedLimits;
 }
-interface TrashItem {
-  trash: string;
+
+/** 0.7: a large file on its way: its bytes come while passes go on, and a pass puts it in place when it is whole. */
+interface Download {
   path: string;
-  sha256?: string;
-  chunks: [number, string][];
-  time: number;
+  want: string;
+  v: Entry;
+  /** Where its bytes are gathered; named after the path and the version, so a later run goes on with it. */
+  part: string;
+  /** Set once the part is whole and checked: its stat then. */
+  done?: Stats;
+  /** Ends it (the reason: another version is wanted, or none; the folder closes). */
+  stop(): void;
+  stopped: boolean;
+  /** When nothing writes to its part any more, however it went. (A pass may wait for this; for `finished` it may not:
+   * that waits for a pass.) */
+  gathered: Promise<unknown>;
+  /** When it is in place, or has failed: what the pass that placed it did, or why it failed. */
+  finished: Promise<SyncReport>;
 }
+/** The large files a pass left on their way, by its report. */
+const comingOf = new WeakMap<SyncReport, Set<Download>>();
 interface JournalBegin {
   id: string;
   op: "replace" | "trash";
@@ -139,6 +158,27 @@ interface JournalBegin {
   /** 0.6.6: what the trash list gets (the file's path, hash and time): a crash before the list is written loses no item. */
   item?: { path: string; sha256?: string; time: number };
 }
+
+/** From this many bytes to be fetched on, a file comes beside the passes, not inside one. */
+const LARGE = 1024 * 1024;
+/** How many large files come at once. */
+const PARALLEL_LARGE = 3;
+/** How often the trash is looked through while the program runs. */
+const TIDY_MS = 6 * 3600_000;
+/** A part no file waits for is deleted when nothing wrote to it for this long. */
+const PART_STALE_MS = 86_400_000;
+const PART_NAME = /^\.([0-9a-f]{16})(?:-[0-9a-f]{16})?\.hromada\.part$/;
+const emptyReport = (): SyncReport => ({ recorded: [], applied: [], trashed: [], skipped: [] });
+/** Two passes' reports as one, with what either left on its way. */
+export function mergeReports(a: SyncReport, b: SyncReport): SyncReport {
+  const m: SyncReport = { recorded: [...a.recorded, ...b.recorded], applied: [...a.applied, ...b.applied], trashed: [...a.trashed, ...b.trashed], skipped: [...a.skipped, ...b.skipped], ...(a.expired || b.expired ? { expired: [...(a.expired ?? []), ...(b.expired ?? [])] } : {}) };
+  const coming = new Set([...(comingOf.get(a) ?? []), ...(comingOf.get(b) ?? [])]);
+  if (coming.size) comingOf.set(m, coming);
+  return m;
+}
+/** The replica key and the folder of the state are this user's alone (0.7). */
+const PRIVATE_FILE = 0o600;
+const PRIVATE_DIR = 0o700;
 
 const stateOf = (root: string, o: { stateDir?: string }) => (o.stateDir ? resolve(o.stateDir) : join(root, STATE_DIR));
 const STATE = (dir: string, f: string) => join(dir, f);
@@ -227,12 +267,12 @@ export class SyncFolder {
       if (e instanceof SyncError) throw e;
     }
     if (o.stateDir && resolve(sd) === resolve(root)) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself");
-    await fs.mkdir(sd);
+    await fs.mkdir(sd, PRIVATE_DIR); // one that is there already keeps its permissions
     if (o.stateDir && (await fs.realpath(sd)) === (await fs.realpath(root))) throw new SyncError("bad_state_dir", "stateDir is the synced folder itself (by another name)");
     if (o.limits !== undefined && !verifyLimits(folderId, owner, o.limits)) throw new SyncError("bad_limits", "the folder's limits are not signed by its owner");
     const limits = o.limits ? { ...(o.limits.maxFileBytes !== undefined ? { maxFileBytes: o.limits.maxFileBytes } : {}), sig: o.limits.sig } : undefined;
     const marker: Marker = { v: 1, folderId: hex(folderId), meshId: hex(o.meshId), owner, root: { dev: st.dev, ino: st.ino }, ...(o.stateDir ? { rootPath: await fs.realpath(root) } : {}), ...(limits ? { limits } : {}) };
-    await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
+    await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)), PRIVATE_FILE);
     await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     return SyncFolder.open(root, o);
   }
@@ -264,6 +304,9 @@ export class SyncFolder {
       if (rel && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel)) ownRel = [rel.split(sep).join("/").toLowerCase()];
     }
     await lock(fs, sd);
+    // 0.7: a key written before with everyone's permissions. One of another user's, or a disk without permissions,
+    // stays as it is
+    await fs.chmod(STATE(sd, "key"), PRIVATE_FILE).catch(() => {});
     // copied elsewhere (another disk, a USB stick, a backup put back): a new replica identity, so the copy and the
     // original never run as one replica (PLAN.md 5)
     let seed = fromHex(new TextDecoder().decode(await fs.readFile(STATE(sd, "key"))).trim());
@@ -272,7 +315,7 @@ export class SyncFolder {
       seed = replicaKey().seed;
       copied = true;
       marker.root = { dev: st.dev, ino: st.ino };
-      await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)));
+      await fs.writeDurable(STATE(sd, "key"), new TextEncoder().encode(hex(seed)), PRIVATE_FILE);
       await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     }
     // confirmed at a new path (the folder was moved): the marker follows it
@@ -281,7 +324,7 @@ export class SyncFolder {
       await fs.writeDurable(STATE(sd, "folder.json"), new TextEncoder().encode(JSON.stringify(marker)));
     }
     const replica = new Replica({ meshId: o.meshId, folderId: fromHex(marker.folderId), owner: marker.owner, key: replicaKey(seed), ...(o.random ? { random: o.random } : {}) });
-    const f = new SyncFolder(root, o, fs, marker, replica, copied);
+    const f = new SyncFolder(root, { ...o }, fs, marker, replica, copied); // its own copy: a mode or a fetch set later is this folder's alone
     f.ownRel = ownRel;
     await f.load();
     return f;
@@ -308,7 +351,8 @@ export class SyncFolder {
     this.index.dirty = false;
     if (cut || damaged || missing) this.forgetLost(damaged || missing);
     for (const e of this.index.values()) if (e.real !== undefined) this.renamed = true;
-    this.trash = await this.readJson<TrashItem[]>("trash.json", []);
+    const listed: unknown = await this.readJson<unknown>("trash.json", []);
+    this.trash = Array.isArray(listed) ? listed.filter((t): t is TrashItem => typeof t?.trash === "string" && typeof t.path === "string" && Array.isArray(t.chunks)) : [];
     this.trashWritten = JSON.stringify(this.trash);
     await this.recover();
     this.caseInsensitive = await this.probeCase();
@@ -371,7 +415,12 @@ export class SyncFolder {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    for (const d of this.downloads.values()) d.stop(); // what has come stays in the part, for the next run
+    await Promise.allSettled([...this.downloads.values()].map((d) => d.finished));
     await this.exclusive(async () => {
+      this.watchClock();
+      await this.writeTrash();
       await this.persistNow();
       await this.fs.rm(STATE(this.stateDir, "lock.boot"));
       await this.fs.rm(STATE(this.stateDir, "lock"));
@@ -540,8 +589,8 @@ export class SyncFolder {
 
   /** `receive`: gives up every local change for the network's version - the local files go to the trash. Returns the
    * paths. */
-  revert(): Promise<string[]> {
-    return this.exclusive(async () => {
+  async revert(): Promise<string[]> {
+    const { out, report } = await this.exclusive(async () => {
       await this.checkRoot();
       const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: [] };
       this.ignore = await this.loadIgnore();
@@ -557,9 +606,10 @@ export class SyncFolder {
         this.index.delete(p); // the network's version is written by the pass below
         out.push(p);
       }
-      await this.syncNow({});
-      return out;
+      return { out, report: await this.syncNow({}) };
     });
+    await this.finish(report);
+    return out;
   }
 
   /** A burst of replacements of one file (someone typing on another computer) keeps the version from before the burst:
@@ -621,9 +671,30 @@ export class SyncFolder {
   /** Scans, records local changes, applies the folder's state to disk. `full` hashes every file whatever its size and
    * times say (an integrity pass: run it now and then, PLAN.md 8). `paths` (0.6): look only at these paths (and, for a
    * folder, everything in it) - what a watcher or an editor says changed; the rest of the folder is taken as the index
-   * has it. `paths: []` only applies what came from the network. A change of `.hromada-ignore` scans everything. */
-  sync(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean } = {}): Promise<SyncReport> {
-    return this.exclusive(() => this.syncNow(o));
+   * has it. `paths: []` only applies what came from the network. A change of `.hromada-ignore` scans everything.
+   * 0.7: it ends when the large files it asked for are in place too, but other passes run meanwhile; `wait: false` ends
+   * with the pass itself (each large file is put in place by a pass of its own, and `finish` waits for them). */
+  async sync(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean; wait?: boolean } = {}): Promise<SyncReport> {
+    const report = await this.exclusive(() => this.syncNow(o));
+    return o.wait === false ? report : this.finish(report);
+  }
+
+  /** Waits for the large files a pass left on their way, and gives the report of it all. */
+  async finish(first: SyncReport): Promise<SyncReport> {
+    let report = first;
+    let coming = comingOf.get(first) ?? new Set<Download>();
+    const seen = new Set<SyncReport>();
+    while (coming.size) {
+      const got = await Promise.all([...coming].map((d) => d.finished));
+      coming = new Set();
+      for (const g of got) {
+        if (seen.has(g)) continue; // several files put in place by one pass
+        seen.add(g);
+        report = mergeReports(report, g);
+        for (const d of comingOf.get(g) ?? []) coming.add(d);
+      }
+    }
+    return report;
   }
 
   /** Before anything scans: the folder is still the one synced - its marker there (default), or its path and identity
@@ -639,7 +710,12 @@ export class SyncFolder {
   }
 
   private async syncNow(o: { full?: boolean; paths?: readonly string[]; confirmMass?: boolean }): Promise<SyncReport> {
+    const coming = new Set<Download>();
     const report: SyncReport = { recorded: [], applied: [], trashed: [], skipped: this.notices.splice(0) };
+    this.placing = undefined; // what comes from here on needs a pass after this one
+    // the paths of large files that have come are looked at too: what the person did there meanwhile is recorded, and the
+    // two versions both stay
+    const come = [...this.downloads.values()].filter((d) => d.done).map((d) => d.path);
     // SYNC_TIMING=1: how long each phase of a pass took (for measuring large folders)
     const t = process.env.SYNC_TIMING === "1" ? { at: performance.now(), out: [] as string[] } : undefined;
     const lap = (name: string) => {
@@ -650,7 +726,7 @@ export class SyncFolder {
     };
     await this.checkRoot();
     this.ignore = await this.loadIgnore();
-    const disk = o.paths && !o.full ? await this.scanPaths(report, o.paths) : await this.scan(report, o.full);
+    const disk = o.paths && !o.full ? await this.scanPaths(report, come.length ? [...o.paths, ...come] : o.paths) : await this.scan(report, o.full);
     lap("scan");
     // 0.6.5: an owner's pass ends the rights whose `until` has passed (SPEC 5.2) - reading stops by the clock at once,
     // writing only with a signed revocation
@@ -664,13 +740,16 @@ export class SyncFolder {
     lap("resolve");
     await this.persistNow();
     lap("persist");
-    if (this.mode !== "send") await this.apply(disk, report); // `send`: nothing of the others is written here
+    if (this.mode !== "send") await this.apply(disk, report, coming); // `send`: nothing of the others is written here
     lap("apply");
     await this.syncDirs();
     await this.writeIndex();
     lap("index");
+    this.watchClock();
+    await this.cleanDue();
     await this.writeTrash();
     if (t) console.log(`pass ms: ${t.out.join(", ")}`);
+    comingOf.set(report, coming);
     return report;
   }
 
@@ -725,6 +804,7 @@ export class SyncFolder {
 
   private async scan(report: SyncReport, full = false): Promise<Map<string, DiskEntry>> {
     const disk = new Map<string, DiskEntry>();
+    this.partsSeen.clear();
     await this.walk(disk, "", full, report);
     return disk;
   }
@@ -746,6 +826,7 @@ export class SyncFolder {
       while (next < entries.length) {
         const name = entries[next++]!.name;
         const at = rel ? `${rel}/${name}` : name;
+        if (PART_NAME.test(name)) this.partsSeen.add(join(this.root, at));
         const p = at.normalize("NFC");
         if (name !== name.normalize("NFC") && names.has(name.normalize("NFC"))) {
           report.skipped.push({ path: p, reason: "two files here have this name, written in two Unicode forms: only one is synced" });
@@ -1074,8 +1155,9 @@ export class SyncFolder {
 
   // ---------- the folder's state onto disk ----------
 
-  private async apply(disk: Map<string, DiskEntry>, report: SyncReport) {
+  private async apply(disk: Map<string, DiskEntry>, report: SyncReport, coming: Set<Download>) {
     const view = this.replica.view();
+    this.lacking.clear();
     const platform = this.o.platform ?? process.platform;
     // 0.6: only the paths where something differs go on - the state, the index and the disk agree on almost every path
     // of a large folder, and a pass that applies one record must not walk 100 000 of them. A state entry already
@@ -1127,7 +1209,10 @@ export class SyncFolder {
       }
     }
     const writing = new Set<Promise<void>>();
-    const fail = (p: string) => (e: unknown) => void report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+    const fail = (p: string) => (e: unknown) => {
+      if ((e as NodeJS.ErrnoException).code === "missing_chunk") this.lacking.add(p);
+      report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+    };
     for (const p of [...downs, ...ups]) {
       const v = view.get(p);
       const i = this.index.get(p);
@@ -1153,16 +1238,13 @@ export class SyncFolder {
         // mode, the network changed the path too: then the local file steps aside as a local-only copy (PLAN.md 7.6)
         if (this.mode !== "receive" || !v || keyOf(v) === keyOf(i) || d?.type !== "file") continue;
         try {
+          if (!(await this.ready(p, v, d, coming))) continue; // the local file stays at its place until the new one is here
           const copy = await this.localCopy(p, d);
           report.skipped.push({ path: p, reason: `a local change met the network's: kept here as ${copy}` });
-        } catch (e) {
-          report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
-          continue;
-        }
-        try {
+          this.index.delete(p); // nothing is there now: should the next step fail, a later pass writes the file
           await this.materialize(p, v, undefined, report);
         } catch (e) {
-          report.skipped.push({ path: p, reason: `${(e as NodeJS.ErrnoException).code ?? "error"}: ${(e as Error).message}` });
+          fail(p)(e);
         }
         continue;
       }
@@ -1213,15 +1295,304 @@ export class SyncFolder {
           this.synced.set(v, entry);
           report.applied.push(p);
         } else if (!d) {
-          const t: Promise<void> = this.materialize(p, v, undefined, report).catch(fail(p)).finally(() => writing.delete(t));
+          const t: Promise<void> = this.ready(p, v, undefined, coming).then((ok) => (ok ? this.materialize(p, v, undefined, report) : undefined)).catch(fail(p)).finally(() => writing.delete(t));
           writing.add(t);
           if (writing.size >= PARALLEL_WRITES) await Promise.race(writing);
-        } else await this.materialize(p, v, d, report);
+        } else if (await this.ready(p, v, d, coming)) await this.materialize(p, v, d, report);
       } catch (e) {
         fail(p)(e);
       }
     }
     await Promise.all(writing);
+    // a large file on its way that no state asks for any more (deleted, now ignored here, or in place some other way)
+    for (const [p, dl] of [...this.downloads]) {
+      const v = view.get(p);
+      if (v?.type === "file" && keyOf(v) !== keyOf(this.index.get(p)) && !this.ignore.ignored(p, false)) continue;
+      dl.stop();
+      this.downloads.delete(p);
+      await dl.gathered;
+      await this.clearParts(p);
+    }
+    await this.clearStaleParts(view);
+  }
+
+  // ---------- large files (0.7) ----------
+
+  private readonly downloads = new Map<string, Download>();
+  private readonly window = new Window();
+  private closing = false;
+  private slots = PARALLEL_LARGE;
+  private readonly queued: (() => void)[] = [];
+  /** What the parts hold, chunk by chunk: a source like any other file (checked when read). */
+  private readonly parts = new Map<string, { path: string; chunks: [number, string][] }>();
+  /** Parts seen by the last whole scan. */
+  private readonly partsSeen = new Set<string>();
+  /** Files the last passes could not write because no peer had a chunk. */
+  private readonly lacking = new Set<string>();
+  /** Whether a file waits for bytes no peer gave: worth another pass when there is a peer. */
+  get incomplete(): boolean {
+    return this.lacking.size > 0;
+  }
+
+  /** Whether `p` can be written by this pass. A file with much to be fetched is not: its bytes are asked for beside
+   * the passes (`coming`), so a small edit does not wait for it, and when they are here a pass puts it in place. */
+  private async ready(p: string, v: Entry, d: DiskEntry | undefined, coming: Set<Download>): Promise<boolean> {
+    if (v.type !== "file" || !this.o.fetch) return true;
+    const want = hex(v.sha256!);
+    const was = this.downloads.get(p);
+    if (was?.want === want) {
+      if (!was.done) coming.add(was);
+      return !!was.done;
+    }
+    const abs = this.at(p, d);
+    const part = join(dirname(abs), `${partStem(p)}-${want.slice(0, 16)}${PART_SUFFIX}`);
+    // what came of it before, of this version or another, is gone on with
+    let large = this.partsOf(p).length > 0;
+    if (!large && v.size >= LARGE) {
+      let missing = 0;
+      const counted = new Set<string>();
+      for (const c of v.chunks) {
+        const s = hex(c.sha);
+        if (counted.has(s) || this.placesOf(s).length) continue;
+        counted.add(s);
+        missing += c.len;
+        if (missing >= LARGE) break;
+      }
+      large = missing >= LARGE;
+    }
+    if (large && !d && (await this.fs.lstat(abs).then(() => true, (e) => !gone(e)))) large = false; // something unseen stands there: said below
+    if (large) await this.makeDir(dirname(abs));
+    if (this.closing) throw Object.assign(new Error("the folder closes"), { code: "closed" });
+    if (was) {
+      was.stop(); // another version is wanted now; what came of the old one is still a source for this one
+      this.downloads.delete(p);
+      if (!large) await was.gathered;
+    }
+    if (!large) return true;
+    coming.add(this.download(p, v, want, part, was?.gathered));
+    return false;
+  }
+
+  private download(p: string, v: Entry, want: string, part: string, after?: Promise<unknown>): Download {
+    let end!: (e: Error) => void;
+    const ended = new Promise<never>((_, no) => {
+      end = no;
+    });
+    ended.catch(() => {});
+    const dl: Download = {
+      path: p,
+      want,
+      v,
+      part,
+      stopped: false,
+      gathered: Promise.resolve(),
+      stop() {
+        dl.stopped = true;
+        end(Object.assign(new Error("stopped"), { code: "stopped" }));
+      },
+      finished: Promise.resolve(emptyReport()),
+    };
+    this.downloads.set(p, dl);
+    const all = (async () => {
+      await after;
+      await this.slot(ended);
+      try {
+        await this.gather(dl, ended);
+      } finally {
+        this.freeSlot();
+      }
+    })();
+    dl.gathered = all.catch(() => {});
+    const go = async (): Promise<SyncReport> => {
+      try {
+        await all;
+      } catch (e) {
+        const mine = this.downloads.get(p);
+        if (mine === dl) this.downloads.delete(p); // a later pass goes on from what the part holds
+        const code = (e as NodeJS.ErrnoException).code;
+        const report = emptyReport();
+        if (dl.stopped) {
+          if (mine && mine !== dl) comingOf.set(report, new Set([mine])); // the newer version is on its way
+          return report;
+        }
+        if (code === "missing_chunk") this.lacking.add(p);
+        report.skipped.push({ path: p, reason: `${code ?? "error"}: ${(e as Error).message}` });
+        return report;
+      }
+      return this.place();
+    };
+    dl.finished = go();
+    dl.finished.catch(() => {}); // told to whoever waits; the next pass meets the same trouble and says so
+    return dl;
+  }
+
+  private freeSlot() {
+    const next = this.queued.shift();
+    if (next) next();
+    else this.slots++;
+  }
+  /** A few large files at once: the others wait their turn (or for their end). */
+  private async slot(ended: Promise<never>) {
+    if (this.slots > 0) {
+      this.slots--;
+      return;
+    }
+    let turn!: () => void;
+    const mine = new Promise<void>((ok) => {
+      turn = ok;
+      this.queued.push(ok);
+    });
+    try {
+      await Promise.race([mine, ended]);
+    } catch (e) {
+      const i = this.queued.indexOf(turn);
+      if (i >= 0) this.queued.splice(i, 1);
+      else this.freeSlot(); // its turn came at the same moment
+      throw e;
+    }
+  }
+
+  /** The pass that puts in place what has come: one for all that came while another pass ran. */
+  private placing?: Promise<SyncReport>;
+  private place(): Promise<SyncReport> {
+    if (this.closing) return Promise.resolve(emptyReport());
+    this.placing ??= this.sync({ paths: [], wait: false });
+    return this.placing;
+  }
+
+  /** Brings a part to the whole file: what it holds already is read and checked chunk by chunk (a crash or a power cut
+   * may have left anything there), the rest is fetched, and the SHA-256 of it all decides. */
+  private async gather(dl: Download, ended: Promise<never>) {
+    const { v, part } = dl;
+    const stopNow = () => {
+      if (dl.stopped) throw Object.assign(new Error("stopped"), { code: "stopped" });
+    };
+    stopNow();
+    const dir = dirname(part);
+    await this.inside(dir);
+    // what an earlier run got of another version of this file: a source for the chunks the two share
+    for (const e of await this.fs.readdir(dir)) {
+      const other = join(dir, e.name);
+      if (other === part || !e.isFile() || !e.name.startsWith(`${partStem(dl.path)}-`) || !e.name.endsWith(PART_SUFFIX) || this.parts.has(other)) continue;
+      const h = await this.hash(other).catch(() => undefined);
+      if (h) this.notePart(dl.path, other, h.chunks);
+      stopNow();
+    }
+    // broken off before in this run: is the next chunk to be had at all? Else the part is not read again for nothing
+    const had = this.parts.get(part)?.chunks.length;
+    const next = had === undefined ? undefined : v.chunks[had];
+    if (next && !(await Promise.race([this.chunk(next.sha, next.len, { later: true }), ended]))) throw missing(next.sha);
+    const whole = createHash("sha256");
+    let keep = 0;
+    let k = 0;
+    let goOn: DiskFs["writeOn"];
+    const st = await this.fs.lstat(part).catch(() => undefined);
+    if (st && (!st.isFile() || st.nlink > 1 || !this.fs.writeOn)) await this.fs.rm(part); // two names: one may be a file in place
+    else if (st) {
+      goOn = this.fs.writeOn;
+      const fh = await this.fs.openRead(part);
+      try {
+        for (; k < v.chunks.length; k++) {
+          const c = v.chunks[k]!;
+          const buf = Buffer.alloc(c.len);
+          if ((await fh.read(buf, keep)) !== c.len || !sha(buf).equals(c.sha)) break;
+          whole.update(buf);
+          keep += c.len;
+          stopNow();
+        }
+      } finally {
+        await fh.close();
+      }
+    }
+    const held: [number, string][] = v.chunks.slice(0, k).map((c) => [c.len, hex(c.sha)]);
+    this.parts.delete(part);
+    this.notePart(dl.path, part, held);
+    const self = this;
+    let at = keep;
+    async function* rest() {
+      for await (const { b, c } of self.arrive(v.chunks, k, ended)) {
+        whole.update(b);
+        yield b;
+        // written: a peer may have it from here
+        const one: [number, string] = [c.len, hex(c.sha)];
+        held.push(one);
+        self.notePlaces(part, [one], at);
+        at += c.len;
+      }
+    }
+    try {
+      if (goOn) await goOn(part, keep, rest());
+      else await this.fs.writeNew(part, rest());
+      if (whole.digest("hex") !== dl.want) throw Object.assign(new Error("the assembled file does not match its SHA-256"), { code: "checksum" });
+      dl.done = await this.fs.lstat(part);
+    } catch (e) {
+      // kept to go on from: what came before a peer left. Nothing else is worth keeping (a full disk needs the room)
+      if (!["missing_chunk", "stopped"].includes((e as NodeJS.ErrnoException).code ?? "") || !held.length) await this.dropPart(part);
+      throw e;
+    }
+  }
+
+  /** The chunks from number `from` on, in order, several asked for ahead. `ended`: a large file's (it may be stopped,
+   * and what small files need goes before it). */
+  private async *arrive(chunks: Entry["chunks"], from: number, ended?: Promise<never>) {
+    const ahead: Promise<Uint8Array | undefined>[] = [];
+    let next = from;
+    for (let k = from; k < chunks.length; k++) {
+      const most = ended ? this.window.limit + 2 : Math.min(8, this.window.limit);
+      while (next < chunks.length && ahead.length < most) {
+        const q = this.chunk(chunks[next]!.sha, chunks[next]!.len, { later: !!ended });
+        q.catch(() => {}); // met when its turn comes, or never
+        ahead.push(q);
+        next++;
+      }
+      const c = chunks[k]!;
+      const b = await (ended ? Promise.race([ahead.shift()!, ended]) : ahead.shift()!);
+      if (!b) throw missing(c.sha);
+      yield { b, c };
+    }
+  }
+
+  private notePart(path: string, part: string, chunks: [number, string][]) {
+    this.parts.set(part, { path, chunks });
+    this.notePlaces(part, chunks);
+  }
+  private async dropPart(part: string) {
+    this.parts.delete(part);
+    await this.fs.rm(part).catch(() => {});
+  }
+  private partsOf(p: string): string[] {
+    return [...this.parts].filter(([, x]) => x.path === p).map(([part]) => part);
+  }
+  /** Every part of `p`, whichever version. */
+  private async clearParts(p: string) {
+    for (const part of this.partsOf(p)) await this.dropPart(part);
+  }
+  /** Parts a crash or an older version left, for files nothing waits for any more. */
+  private async clearStaleParts(view: Map<string, Entry>) {
+    // this run's own, broken off, for a file no longer wanted
+    for (const [part, { path }] of [...this.parts]) {
+      const v = view.get(path);
+      if (!this.downloads.has(path) && (v?.type !== "file" || keyOf(v) === keyOf(this.index.get(path)))) await this.dropPart(part);
+    }
+    const left = [...this.partsSeen].filter((x) => !this.parts.has(x));
+    this.partsSeen.clear();
+    if (!left.length) return;
+    const waits = new Map<string, boolean>(); // by the beginning of the part's name: whether its file is still to come
+    for (const [p, v] of view) if (v.type === "file") waits.set(partStem(p), keyOf(v) !== keyOf(this.index.get(p)));
+    for (const part of left) {
+      const w = waits.get(`.${PART_NAME.exec(basename(part))![1]}`);
+      if (w) continue;
+      const st = await this.fs.lstat(part).catch(() => undefined);
+      // of a file in place here: at once. Of one this folder does not know (deleted since; or another program's): when old
+      if (st?.isFile() && (w === false || Date.now() - st.mtimeMs > PART_STALE_MS)) await this.fs.rm(part).catch(() => {});
+    }
+  }
+
+  /** Whether a chunk this replica lacks is about to be here: part of a large file on its way. */
+  expects(want: Uint8Array): boolean {
+    const w = Buffer.from(want);
+    for (const d of this.downloads.values()) if (!d.done && !d.stopped && d.v.chunks.some((c) => w.equals(c.sha))) return true;
+    return false;
   }
 
   private rootReal?: string;
@@ -1260,7 +1631,7 @@ export class SyncFolder {
     const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
     await this.journal({ id, op: "trash", target: relOf(this.root, abs), trash, item: { path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), time: Date.now() } });
     await this.fs.rename(abs, join(this.root, trash));
-    this.trash.push({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
+    this.bin({ trash, path: p, ...(i.sha256 ? { sha256: i.sha256 } : {}), chunks: i.chunks, time: Date.now() });
     this.notePlaces(join(this.root, trash), i.chunks);
     await this.journalDone(id);
     this.index.delete(p);
@@ -1290,11 +1661,8 @@ export class SyncFolder {
     return rel;
   }
 
-  /** Writes a file of the folder's state: built from chunks next to the target, checked, then put in place by rename,
-   * the old file going to the trash first (PLAN.md 8.3). */
-  private async materialize(p: string, v: Entry, d: DiskEntry | undefined, report: SyncReport) {
-    const abs = this.at(p, d);
-    const dir = dirname(abs);
+  /** Makes a file's folder, if it is not there. */
+  private async makeDir(dir: string) {
     // the nearest folder that is there must be inside, before anything is made in it (a junction leads out)
     for (let at = dir; ; at = dirname(at)) {
       try {
@@ -1308,6 +1676,14 @@ export class SyncFolder {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT" || at === resolve(this.root) || at === dirname(at)) throw e;
       }
     }
+  }
+
+  /** Writes a file of the folder's state: built from chunks next to the target, checked, then put in place by rename,
+   * the old file going to the trash first (PLAN.md 8.3). */
+  private async materialize(p: string, v: Entry, d: DiskEntry | undefined, report: SyncReport) {
+    const abs = this.at(p, d);
+    const dir = dirname(abs);
+    await this.makeDir(dir);
     if (d?.type === "dir") {
       // a file won over a folder of that name: the folder must be empty by now (its files were removed first)
       try {
@@ -1322,35 +1698,50 @@ export class SyncFolder {
     const stands = () => this.fs.lstat(abs).then(() => true, (e) => !gone(e));
     const unseen = () => void report.skipped.push({ path: p, reason: "something not scanned yet stands here (left for the next scan)", retry: true });
     if (!d && (await stands())) return unseen(); // before its bytes are asked for
-    const part = join(dir, `.${hex(sha(new TextEncoder().encode(p))).slice(0, 16)}${PART_SUFFIX}`);
-    await this.fs.rm(part);
     const want = hex(v.sha256!);
-    const whole = createHash("sha256");
-    const self = this;
-    async function* pieces() {
-      for (const c of v.chunks) {
-        const b = await self.chunk(c.sha, c.len);
-        if (!b) throw Object.assign(new Error(`chunk ${hex(c.sha).slice(0, 12)} not found here or at any peer`), { code: "missing_chunk" });
-        whole.update(b);
-        yield b;
+    const dl = this.downloads.get(p);
+    const come = dl?.done && dl.want === want ? dl : undefined;
+    const part = come ? come.part : join(dir, `${partStem(p)}${PART_SUFFIX}`);
+    // a large file that has come stays for the next pass when this one cannot place it; anything else is made again
+    const discard = async () => {
+      if (!come) await this.fs.rm(part);
+    };
+    if (come) {
+      const st = await this.fs.lstat(part).catch(() => undefined);
+      if (!st || !sameStat(st, come.done!)) {
+        // not the bytes that were checked
+        this.downloads.delete(p);
+        this.lacking.add(p);
+        report.skipped.push({ path: p, reason: "its received bytes changed before they were put in place (left for the next pass)", retry: true });
+        return;
       }
-    }
-    try {
-      await this.fs.writeNew(part, pieces());
-    } catch (e) {
+    } else {
       await this.fs.rm(part);
-      throw e;
-    }
-    if (whole.digest("hex") !== want) {
-      await this.fs.rm(part);
-      throw Object.assign(new Error("the assembled file does not match its SHA-256"), { code: "checksum" });
+      const whole = createHash("sha256");
+      const self = this;
+      async function* pieces() {
+        for await (const { b } of self.arrive(v.chunks, 0)) {
+          whole.update(b);
+          yield b;
+        }
+      }
+      try {
+        await this.fs.writeNew(part, pieces());
+      } catch (e) {
+        await this.fs.rm(part);
+        throw e;
+      }
+      if (whole.digest("hex") !== want) {
+        await this.fs.rm(part);
+        throw Object.assign(new Error("the assembled file does not match its SHA-256"), { code: "checksum" });
+      }
     }
     const id = hex(sha(new TextEncoder().encode(`${p}:${Date.now()}:${Math.random()}`))).slice(0, 16);
     let trash: string | undefined;
     if (d) {
       const st = await this.fs.lstat(abs);
       if (!sameStat(st, d)) {
-        await this.fs.rm(part);
+        await discard();
         report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)", retry: true });
         return;
       }
@@ -1358,7 +1749,7 @@ export class SyncFolder {
     } else if (await stands()) {
       // 0.6.5: the scan saw nothing here, and now something stands here: a file made while the chunks came, one a pass
       // without a scan never looked at, or another file this name also opens (a Windows 8.3 name). Never written over
-      await this.fs.rm(part);
+      await discard();
       return unseen();
     }
     // the journal guards a replace (the old file moves to the trash first). A new file needs none: a crash before the
@@ -1371,18 +1762,28 @@ export class SyncFolder {
       if (!sameStat(moved, { size: d.size, mtimeMs: d.mtimeMs, ino: d.ino })) {
         // edited between the check and the move: put it back and leave it to the next scan
         await this.fs.rename(join(this.root, trash), abs);
-        await this.fs.rm(part);
+        await discard();
         await this.journalDone(id);
         report.skipped.push({ path: p, reason: "changed while syncing (left for the next scan)", retry: true });
         return;
       }
-      this.trash.push({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
+      this.bin({ trash, path: p, ...(d.sha256 ? { sha256: d.sha256 } : {}), chunks: d.chunks, time: Date.now() });
       this.notePlaces(join(this.root, trash), d.chunks);
     }
     try {
       await this.inside(dir);
-      await this.fs.rename(part, abs);
+      // 0.7: never over a file made there since the look above, a moment ago as it was
+      if (this.fs.renameNew) await this.fs.renameNew(part, abs);
+      else await this.fs.rename(part, abs);
     } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+        if (trash) {
+          await this.journalDone(id); // the old version is in the trash, and what stands here now is a new file
+          this.index.delete(p);
+        }
+        await discard();
+        return unseen();
+      }
       if (trash) {
         try {
           await this.fs.rename(join(this.root, trash), abs); // the old file back in place
@@ -1392,7 +1793,7 @@ export class SyncFolder {
           // both failed: the journal stays open and the next open finishes or rolls it back
         }
       }
-      await this.fs.rm(part);
+      await discard();
       throw e;
     }
     if (trash) {
@@ -1405,6 +1806,8 @@ export class SyncFolder {
     const entry = named({ type: "file", size: v.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, ino: st.ino, exec: v.exec, sha256: want, chunks: chunkList(v.chunks.map((c) => [c.len, hex(c.sha)]), want), vector: toHexRefs(v.vector) }, p, relOf(this.root, abs));
     this.index.set(p, entry);
     this.synced.set(v, entry); // in step: the next pass skips it
+    if (come) this.downloads.delete(p);
+    await this.clearParts(p);
     this.notePlaces(abs, entry.chunks);
     report.applied.push(p);
   }
@@ -1413,7 +1816,7 @@ export class SyncFolder {
 
   /** A chunk by its SHA-256: from a file of the folder, from the trash, or from `fetch`; always checked. Serving a peer,
    * pass `local`: asking the network again from there could go round between peers forever. */
-  async chunk(want: Uint8Array, len: number, o: { local?: boolean } = {}): Promise<Uint8Array | undefined> {
+  async chunk(want: Uint8Array, len: number, o: { local?: boolean; /** 0.7: after what is asked for without it */ later?: boolean } = {}): Promise<Uint8Array | undefined> {
     const w = hex(want);
     for (const pl of this.placesOf(w)) {
       try {
@@ -1429,8 +1832,9 @@ export class SyncFolder {
         // gone or changed: try the next place
       }
     }
-    if (o.local) return undefined;
-    const got = await this.o.fetch?.(want);
+    const fetch = this.o.fetch;
+    if (o.local || !fetch) return undefined;
+    const got = await this.window.run(() => fetch(want), o.later);
     return got && got.length === len && hex(sha(got)) === w ? got : undefined;
   }
 
@@ -1443,12 +1847,12 @@ export class SyncFolder {
   private places?: Map<string, { file: string; at: number; len: number }[]>;
   /** Where a chunk sits (files of the folder, then the trash), from a map built once and dropped when things move. */
   private placesCount = 0;
+  private placesBuilt = 0;
   /** 0.6: the map is kept across passes and told of every file written or moved to the trash (a pass that brings one
    * file must not rebuild it for 100 000). A place that went stale costs nothing: every chunk read from one is checked
    * by its SHA-256 and the next place tried. Built again once the stale ones could outnumber the real ones. */
-  private notePlaces(file: string, chunks: [number, string][]) {
+  private notePlaces(file: string, chunks: [number, string][], at = 0) {
     if (!this.places) return;
-    let at = 0;
     for (const [len, s] of chunks) {
       const list = this.places.get(s);
       if (list) list.push({ file, at, len });
@@ -1456,7 +1860,7 @@ export class SyncFolder {
       at += len;
       this.placesCount++;
     }
-    if (this.placesCount > 2 * (this.index.size + this.trash.length) + 1000) this.places = undefined;
+    if (this.placesCount > 2 * this.placesBuilt + 1000) this.places = undefined;
   }
   private placesOf(w: string): { file: string; at: number; len: number }[] {
     if (!this.places) {
@@ -1473,7 +1877,9 @@ export class SyncFolder {
       };
       for (const [p, e] of this.index) add(this.at(p, e), e.chunks);
       for (const t of this.trash) add(join(this.root, t.trash), t.chunks);
+      for (const [part, x] of this.parts) add(part, x.chunks);
       for (const l of m.values()) this.placesCount += l.length;
+      this.placesBuilt = this.placesCount;
       this.places = m;
     }
     return this.places.get(w) ?? [];
@@ -1549,22 +1955,83 @@ export class SyncFolder {
 
   // ---------- trash retention (PLAN.md 12) ----------
 
-  /** Removes trash older than `maxAgeMs` (default 30 days). Returns what went. */
-  async pruneTrash(o: { maxAgeMs?: number; now?: number } = {}): Promise<string[]> {
-    const now = o.now ?? Date.now();
-    const maxAge = o.maxAgeMs ?? 30 * 86_400_000;
-    const gone: string[] = [];
-    const keep: TrashItem[] = [];
+  /** Removes trash older than `maxAgeMs` (default 30 days) at once. Returns what went. */
+  pruneTrash(o: { maxAgeMs?: number; now?: number } = {}): Promise<string[]> {
+    return this.exclusive(async () => {
+      const now = o.now ?? Date.now();
+      const maxAge = o.maxAgeMs ?? TRASH_KEEP_MS;
+      const went = await this.clean((t) => now - t.time > maxAge);
+      await this.writeTrash();
+      return went;
+    });
+  }
+
+  private clock = new SteadyClock();
+  /** When the files this run moved to the trash went there, by a clock nobody sets. */
+  private readonly binned = new WeakMap<TrashItem, number>();
+  private tidied = Number.NEGATIVE_INFINITY;
+  private bin(t: TrashItem) {
+    this.trash.push(t);
+    this.binned.set(t, this.clock.ran());
+  }
+  /** The clock was set ahead: what this run put in the trash before that is as old as it has been there, not as the two
+   * clocks say. */
+  private watchClock(): boolean {
+    const now = this.clock.jumped();
+    if (now === undefined) return false;
     for (const t of this.trash) {
-      if (now - t.time > maxAge) {
-        await this.fs.rm(join(this.root, t.trash));
-        gone.push(t.trash);
-      } else keep.push(t);
+      const at = this.binned.get(t);
+      if (at !== undefined) t.from = now - (this.clock.ran() - at);
     }
-    this.trash = keep;
-    this.places = undefined;
-    await this.writeTrash();
-    return gone;
+    return true;
+  }
+  /** 0.7: deletes what has been in the trash for longer than `trashKeepMs` (30 days): every pass asks, a link does
+   * between passes, and every six hours one does it. An item goes at the second look that finds it old, a day or more
+   * after the first. */
+  async tidy(): Promise<void> {
+    const jumped = this.watchClock();
+    if (this.closing || (!jumped && this.clock.ran() - this.tidied < TIDY_MS)) return;
+    await this.exclusive(async () => {
+      await this.cleanDue();
+      await this.writeTrash();
+    });
+  }
+  private async cleanDue() {
+    const keep = this.o.trashKeepMs ?? TRASH_KEEP_MS;
+    if (this.clock.ran() - this.tidied < TIDY_MS) return;
+    this.tidied = this.clock.ran();
+    if (keep === Number.POSITIVE_INFINITY) return;
+    const now = this.clock.now();
+    await this.clean((t, mtimeMs) => tooOld(t, mtimeMs, now, keep));
+  }
+  private async clean(old: (t: TrashItem, mtimeMs: number) => boolean): Promise<string[]> {
+    const went: string[] = [];
+    const keep = new Set<TrashItem>();
+    const goes = new Map<TrashItem, boolean>(); // whether its file is there
+    const stays = new Set<string>(); // two items may name one file (it was taken out, and another came to its place)
+    for (const t of this.trash) {
+      // by the list alone first: most items are young, and nothing of them is looked at on disk
+      if (!old(t, 0)) {
+        keep.add(t);
+        stays.add(t.trash);
+        continue;
+      }
+      const m = await inTrash(this.fs, this.root, t.trash, this.o.platform ?? process.platform);
+      if (m !== undefined && old(t, m === "gone" ? 0 : m)) goes.set(t, m !== "gone");
+      else {
+        keep.add(t);
+        stays.add(t.trash);
+      }
+    }
+    for (const [t, there] of goes) {
+      if (there && (stays.has(t.trash) || !(await removeFromTrash(this.fs, this.root, t.trash)))) keep.add(t);
+      else went.push(t.trash);
+    }
+    if (went.length) {
+      this.trash = this.trash.filter((t) => keep.has(t));
+      this.places = undefined;
+    }
+    return went;
   }
 
   /** What the trash holds (newest last). */
@@ -1573,6 +2040,9 @@ export class SyncFolder {
   }
 }
 
+const missing = (c: Uint8Array) => Object.assign(new Error(`chunk ${hex(c).slice(0, 12)} not found here or at any peer`), { code: "missing_chunk" });
+/** How the names of a path's parts begin. */
+const partStem = (p: string) => `.${hex(sha(new TextEncoder().encode(p))).slice(0, 16)}`;
 const relOf = (root: string, abs: string) => relative(root, abs).split(sep).join("/");
 
 const sameRefs = (a: readonly HexRef[], b: readonly HexRef[]) => a.length === b.length && a.every((x, k) => x[0] === b[k]![0] && x[1] === b[k]![1] && x[2] === b[k]![2]);

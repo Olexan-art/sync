@@ -1,6 +1,6 @@
 # Security
 
-**Status: 0.5 - modes, invitations and `with` over a hromada mesh.** This file states the model the engine, the disk layer and the
+**Status: 0.7.** This file states the model the engine, the disk layer and the
 transport enforce, and their limits.
 
 ## What the engine enforces
@@ -29,6 +29,11 @@ transport enforce, and their limits.
   is checked to be inside the synced folder: a junction or link planted in a parent cannot redirect it. Links found by
   the scan are not followed.
 - **Nothing is replaced without a way back.** The old file goes to the trash first, through a journal with fsync.
+- **The trash is cleaned with care** (0.7): only files its list names, plain files under `.hromada-trash/` by their real
+  path too, and only after two looks a day apart found them older than `trashKeepMs`.
+- **The replica key** (`.hromada/key`) is written with 0600, and one with wider permissions is tightened when the folder
+  opens. On Windows it has the permissions of its folder.
+- **Rules cost bounded time** (0.7): a pattern in the synced `.hromada-ignore` cannot stop the others' programs.
 - **What is ignored stays local.** A file that becomes ignored is forgotten by this replica, never deleted on others;
   nothing ignored here is written from a record.
 
