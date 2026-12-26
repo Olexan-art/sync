@@ -88,6 +88,24 @@ test("0.7.2 watch: closed before that scan, or broken before it: it does not com
   await g.close();
 });
 
+test("0.7.2 watch: another watcher starting or stopping is followed by one scan of this folder", async () => {
+  const f = await SyncFolder.create(await tmp(), { meshId });
+  const g = await SyncFolder.create(await tmp(), { meshId });
+  let passes = 0;
+  const one = watchFolder(f, { debounceMs: 20, settleMs: 150, watch: fakeWatch().watch, onChange: async (p) => void (p === undefined && passes++) });
+  await until("its own scan", () => passes === 1);
+  const other = watchFolder(g, { debounceMs: 20, settleMs: 0, watch: fakeWatch().watch, onChange: async () => {} });
+  await until("a scan after the other started", () => passes === 2);
+  await other.close();
+  await other.close(); // twice is once
+  await until("a scan after the other stopped", () => passes === 3);
+  await sleep(500);
+  assert.equal(passes, 3, "one for each");
+  await one.close();
+  await f.close();
+  await g.close();
+});
+
 test("0.7.2 watch: a program that only watches is not kept running by the scan to come", async () => {
   const code = `import { mkdtempSync } from "node:fs"; import { watchFolder } from ${JSON.stringify(new URL("../src/disk/watch.ts", import.meta.url).href)};
     watchFolder({ root: mkdtempSync(${JSON.stringify(join(tmpdir(), "hsync-watch-"))}), isOwnPath: () => false, indexed: () => undefined }, { settleMs: 60_000, onChange: async () => {} }); console.log("watching");`;
