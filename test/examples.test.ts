@@ -32,7 +32,7 @@ for (const [file, res] of Object.entries(expect)) {
 // own as someone who just copied it would.
 const promised: Record<string, RegExp[]> = {
   "README.md": [/the NAS has notes\.md/, /\[ 'notes\.md' \]/],
-  "README.uk.md": [/на NAS є notes\.md/, /\[ 'notes\.md' \]/],
+  "docs/README.uk.md": [/на NAS є notes\.md/, /\[ 'notes\.md' \]/],
 };
 for (const [file, res] of Object.entries(promised)) {
   test(`${file}: the code in it runs as it stands`, { skip: built ? false : "npm run build first" }, async () => {

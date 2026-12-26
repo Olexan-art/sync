@@ -88,12 +88,12 @@ await nas.stop();
 
 ## Як перевірено
 
-- 195 тестів: еталонні вектори (корені Меркла Certificate Transparency, вектор ed25519 з RFC 8032), канонічне
+- 196 тестів: еталонні вектори (корені Меркла Certificate Transparency, вектор ed25519 з RFC 8032), канонічне
   кодування, кожне правило записів, конфлікти, доступ, епохи, знімки, приклади.
 - **Fuzz у симуляції**: світи з 3-5 копій, випадкові правки, видалення, часткова доставка не за порядком, рестарти,
   відновлення зі старих бекапів, клони віртуалок, відкликання; після «загоєння мережі» кожен світ мусить зійтися без
   жодної втраченої прийнятої версії. **5 000 світів по 120-200 кроків - чисто**; дорогою fuzz знайшов 15 справжніх
-  способів загубити дані, кожен виправлено і записано в [SPEC.md](SPEC.md).
+  способів загубити дані, кожен виправлено і записано в [SPEC.md](https://github.com/Olexan-art/sync/blob/main/SPEC.md).
 - **Справжня мережа** (0.4): дві копії з правками, учасник без доступу, пізній учасник, підроблене і повторене
   привітання, відкликана копія - кожен тест безпеки перевірено: без свого захисту він падає.
 - **Великі файли** (0.7): випадкові світи з правками з обох боків, обривами, перезапусками й пошкодженими частинами
@@ -111,26 +111,26 @@ await nas.stop();
 | пам'ять | ~4,2 КБ на файл (~420 МБ на 100 000) |
 
 ```sh
-npm ci && npm run build && npm test             # 195 тестів: юніт, диск зі збоями, мережа, 120 світів рушія, 6 світів на дисках
+npm ci && npm run build && npm test             # 196 тестів: юніт, диск зі збоями, мережа, 120 світів рушія, 6 світів на дисках
 FUZZ_RUNS=2000 FUZZ_STEPS=200 npm test          # більше
 ```
 
 ## Приклади
 
-[examples/](examples/): десять цілих програм приблизно по 30 рядків, тести запускають їх при кожній зміні.
+[examples/](https://github.com/Olexan-art/sync/tree/main/examples): десять цілих програм приблизно по 30 рядків, тести запускають їх при кожній зміні.
 
 | Файл | Що показує |
 |---|---|
-| [01-conflict-two-laptops.mjs](examples/01-conflict-two-laptops.mjs) | Дві офлайн-правки одного файлу: однаковий переможець і одна копія на обох |
-| [02-order-does-not-matter.mjs](examples/02-order-does-not-matter.mjs) | Зміни трьох машин у всіх 6 порядках надходження: один результат |
-| [03-revoke-a-laptop.mjs](examples/03-revoke-a-laptop.mjs) | Загублений ноутбук відкликано: написане раніше лишається, вкрадений ключ писати не може |
-| [04-restore-from-backup.mjs](examples/04-restore-from-backup.mjs) | Машина з давнього бекапу пише офлайн: жодна версія не перезаписана |
-| [05-two-real-folders.mjs](examples/05-two-real-folders.mjs) | Дві справжні теки: файли й теки доходять, правка з обох боків - обидві версії, видалене йде в кошик |
-| [06-over-the-mesh.mjs](examples/06-over-the-mesh.mjs) | Два учасники мережі hromada: файл і його правка йдуть шифрованими з'єднаннями |
-| [07-jsonld-site-sync.mjs](examples/07-jsonld-site-sync.mjs) | Усі три бібліотеки: JSON-LD сайту за його sitemap (WordPress, Shopify, будь-який), стиснений recpack, на другій машині; на другий день їде лише мала дельта, і видно сторінку, що загубила ціну |
-| [08-nas-receive.mjs](examples/08-nas-receive.mjs) | NAS, запрошений ноутбуком: бере всі зміни в режимі `receive` лише з правом читання, свої файли тримає в себе, а видалене потрапляє в його кошик |
-| [09-publish-send.mjs](examples/09-publish-send.mjs) | Сайт публікується на два сервери: публікатор у режимі `send`, сервери в `receive`; ручна правка на сервері відходить убік як локальна копія, коли приходить нова версія |
-| [10-guest-until.mjs](examples/10-guest-until.mjs) | Гість, запрошений з `until`: читає до цього часу, потім не отримує нічого нового і зберігає те, що вже скопіював |
+| [01-conflict-two-laptops.mjs](https://github.com/Olexan-art/sync/blob/main/examples/01-conflict-two-laptops.mjs) | Дві офлайн-правки одного файлу: однаковий переможець і одна копія на обох |
+| [02-order-does-not-matter.mjs](https://github.com/Olexan-art/sync/blob/main/examples/02-order-does-not-matter.mjs) | Зміни трьох машин у всіх 6 порядках надходження: один результат |
+| [03-revoke-a-laptop.mjs](https://github.com/Olexan-art/sync/blob/main/examples/03-revoke-a-laptop.mjs) | Загублений ноутбук відкликано: написане раніше лишається, вкрадений ключ писати не може |
+| [04-restore-from-backup.mjs](https://github.com/Olexan-art/sync/blob/main/examples/04-restore-from-backup.mjs) | Машина з давнього бекапу пише офлайн: жодна версія не перезаписана |
+| [05-two-real-folders.mjs](https://github.com/Olexan-art/sync/blob/main/examples/05-two-real-folders.mjs) | Дві справжні теки: файли й теки доходять, правка з обох боків - обидві версії, видалене йде в кошик |
+| [06-over-the-mesh.mjs](https://github.com/Olexan-art/sync/blob/main/examples/06-over-the-mesh.mjs) | Два учасники мережі hromada: файл і його правка йдуть шифрованими з'єднаннями |
+| [07-jsonld-site-sync.mjs](https://github.com/Olexan-art/sync/blob/main/examples/07-jsonld-site-sync.mjs) | Усі три бібліотеки: JSON-LD сайту за його sitemap (WordPress, Shopify, будь-який), стиснений recpack, на другій машині; на другий день їде лише мала дельта, і видно сторінку, що загубила ціну |
+| [08-nas-receive.mjs](https://github.com/Olexan-art/sync/blob/main/examples/08-nas-receive.mjs) | NAS, запрошений ноутбуком: бере всі зміни в режимі `receive` лише з правом читання, свої файли тримає в себе, а видалене потрапляє в його кошик |
+| [09-publish-send.mjs](https://github.com/Olexan-art/sync/blob/main/examples/09-publish-send.mjs) | Сайт публікується на два сервери: публікатор у режимі `send`, сервери в `receive`; ручна правка на сервері відходить убік як локальна копія, коли приходить нова версія |
+| [10-guest-until.mjs](https://github.com/Olexan-art/sync/blob/main/examples/10-guest-until.mjs) | Гість, запрошений з `until`: читає до цього часу, потім не отримує нічого нового і зберігає те, що вже скопіював |
 
 Сам рушій, без диска й мережі - дві машини й записи, якими вони обмінюються:
 
@@ -153,8 +153,8 @@ console.log([...work.view().keys()]);           // [ "notes.md" ], однако�
 
 ## Документи
 
-- [PLAN.md](PLAN.md) - що робитиме v1: три режими папок (`both`, `send`, `receive`), `.hromada-trash`, watcher, CLI,
+- [PLAN.md](https://github.com/Olexan-art/sync/blob/main/PLAN.md) - що робитиме v1: три режими папок (`both`, `send`, `receive`), `.hromada-trash`, watcher, CLI,
   MCP, `explain()`; гарантії й етапи.
-- [SPEC.md](SPEC.md) - формат 1. [SECURITY.md](SECURITY.md) - модель загроз. [CHANGELOG.md](CHANGELOG.md).
+- [SPEC.md](https://github.com/Olexan-art/sync/blob/main/SPEC.md) - формат 1. [SECURITY.md](https://github.com/Olexan-art/sync/blob/main/SECURITY.md) - модель загроз. [CHANGELOG.md](https://github.com/Olexan-art/sync/blob/main/CHANGELOG.md).
 
 Node.js 22.15+, одна залежність (recpack). Apache-2.0.

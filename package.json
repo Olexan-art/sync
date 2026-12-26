@@ -1,6 +1,6 @@
 {
   "name": "@hromada/sync",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "type": "module",
   "description": "Peer-to-peer folder sync as a Node.js library, over the hromada encrypted mesh: three folder modes, conflict copies that never lose data, a trash, a watcher, explain() for every decision.",
   "license": "Apache-2.0",
@@ -23,7 +23,6 @@
   "files": [
     "dist",
     "README.md",
-    "README.uk.md",
     "PLAN.md",
     "SPEC.md",
     "SECURITY.md",
